@@ -1,0 +1,136 @@
+import 'package:path/path.dart' as p;
+
+/// Technical audio parameters reported by the decoder / container.
+class AudioTechSpecs {
+  const AudioTechSpecs({
+    this.codec,
+    this.sampleFormat,
+    this.sampleRateHz,
+    this.bitrateBps,
+    this.channels,
+  });
+
+  final String? codec;
+  final String? sampleFormat;
+  final int? sampleRateHz;
+  final double? bitrateBps;
+  final String? channels;
+
+  bool get isHiRes {
+    final sr = sampleRateHz ?? 0;
+    final fmt = (sampleFormat ?? '').toLowerCase();
+    final isHighBitDepth =
+        fmt.contains('24') || fmt.contains('32') || fmt.contains('float');
+    return sr > 48000 || isHighBitDepth;
+  }
+
+  String get formattedSampleRate {
+    final sr = sampleRateHz;
+    if (sr == null || sr <= 0) return '-- KHZ';
+    final khz = sr / 1000.0;
+    final text = khz == khz.roundToDouble()
+        ? khz.toStringAsFixed(0)
+        : khz.toStringAsFixed(1);
+    return '$text KHZ';
+  }
+
+  String get formattedBitrate {
+    final bps = bitrateBps;
+    if (bps == null || bps <= 0) return '-- KBPS';
+    return '${(bps / 1000).round()} KBPS';
+  }
+
+  String get formattedBitDepth {
+    final fmt = (sampleFormat ?? '').toLowerCase();
+    if (fmt.contains('32') || fmt.contains('float')) return '32-BIT';
+    if (fmt.contains('24')) return '24-BIT';
+    if (fmt.contains('16') || fmt.contains('s16')) return '16-BIT';
+    return fmt.isEmpty ? '-- BIT' : fmt.toUpperCase();
+  }
+
+  String get formattedCodec => (codec ?? '--').toUpperCase();
+
+  String get formattedChannels => (channels ?? 'STEREO').toUpperCase();
+
+  AudioTechSpecs copyWith({
+    String? codec,
+    String? sampleFormat,
+    int? sampleRateHz,
+    double? bitrateBps,
+    String? channels,
+  }) {
+    return AudioTechSpecs(
+      codec: codec ?? this.codec,
+      sampleFormat: sampleFormat ?? this.sampleFormat,
+      sampleRateHz: sampleRateHz ?? this.sampleRateHz,
+      bitrateBps: bitrateBps ?? this.bitrateBps,
+      channels: channels ?? this.channels,
+    );
+  }
+}
+
+/// Immutable representation of an audio track in EvalAudio.
+class AudioTrack {
+  const AudioTrack({
+    required this.id,
+    required this.path,
+    required this.title,
+    required this.artist,
+    required this.album,
+    required this.extension,
+    this.duration,
+  });
+
+  final String id;
+  final String path;
+  final String title;
+  final String artist;
+  final String album;
+  final String extension;
+  final Duration? duration;
+
+  /// Builds a clean [AudioTrack] from a local file path until full tag
+  /// extraction is added in Milestone 2.
+  factory AudioTrack.fromFilePath(String filePath) {
+    final normalized = p.normalize(filePath);
+    final ext = p.extension(normalized).replaceFirst('.', '').toUpperCase();
+    final rawName = p.basenameWithoutExtension(normalized);
+    final parentDir = p.basename(p.dirname(normalized));
+
+    String parsedArtist = 'Unknown Artist';
+    String parsedTitle = rawName;
+
+    // Basic "Artist - Title" filename heuristic for Week 1 local files.
+    final separatorIndex = rawName.indexOf(' - ');
+    if (separatorIndex > 0 && separatorIndex + 3 < rawName.length) {
+      parsedArtist = rawName.substring(0, separatorIndex).trim();
+      parsedTitle = rawName.substring(separatorIndex + 3).trim();
+    }
+
+    return AudioTrack(
+      id: normalized,
+      path: normalized,
+      title: parsedTitle.isEmpty ? rawName : parsedTitle,
+      artist: parsedArtist,
+      album: parentDir.isEmpty ? 'Local Library' : parentDir,
+      extension: ext.isEmpty ? 'AUDIO' : ext,
+    );
+  }
+
+  bool get isLossless => const {
+        'FLAC',
+        'WAV',
+        'ALAC',
+        'AIFF',
+        'AIF',
+        'DSF',
+        'DFF',
+      }.contains(extension.toUpperCase());
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) || (other is AudioTrack && other.id == id);
+
+  @override
+  int get hashCode => id.hashCode;
+}
