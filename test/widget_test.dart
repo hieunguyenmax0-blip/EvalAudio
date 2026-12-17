@@ -7,6 +7,10 @@ import 'package:eval_audio/core/audio/smart_shuffle.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
 import 'package:eval_audio/core/library/local_scanner.dart';
+import 'package:eval_audio/core/lyrics/instrumental_detector.dart';
+import 'package:eval_audio/core/lyrics/lrc_parser.dart';
+import 'package:eval_audio/core/lyrics/netease_lyrics_provider.dart';
+import 'package:eval_audio/core/metadata/filename_cleaner.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/main.dart';
@@ -543,5 +547,204 @@ void main() {
     await tester.pump();
     expect(soughtRatio, isNotNull);
     expect(soughtRatio!, closeTo(0.5, 0.08));
+  });
+
+  test('FilenameCleaner strips download junk and generic folders', () {
+    final parsed = FilenameCleaner.parseArtistAndTitle(
+      '01. Ryuichi_Sakamoto - Merry Christmas Mr. Lawrence (Official Audio) [abc123XYZ09]',
+    );
+    expect(parsed.artist, 'Ryuichi Sakamoto');
+    expect(parsed.title, 'Merry Christmas Mr. Lawrence');
+    expect(FilenameCleaner.cleanAlbumFromFolder('Downloads'), 'Single / Local');
+    expect(FilenameCleaner.cleanAlbumFromFolder('Playing the Piano'),
+        'Playing the Piano');
+  });
+
+  test('LrcParser parses synced timestamps and resolves active line index', () {
+    const sampleLrc = '''
+[ar:Accusefive]
+[00:12.50] Line one
+[00:20.00][00:45.25] Repeated chorus
+[00:30.00] Line two
+''';
+    final parsed = LrcParser.parse(sampleLrc, sourceLabel: 'LOCAL .LRC');
+    expect(parsed.isSynced, isTrue);
+    expect(parsed.lines.length, 4);
+    expect(parsed.activeLineIndexAt(const Duration(seconds: 5)), -1);
+    expect(parsed.activeLineIndexAt(const Duration(seconds: 15)), 0);
+    expect(parsed.activeLineIndexAt(const Duration(seconds: 25)), 1);
+    expect(parsed.activeLineIndexAt(const Duration(seconds: 46)), 3);
+  });
+
+  test('SQLite caches lyrics and updateTrackMetadata updates live track',
+      () async {
+    final fakeEngine = FakeAudioEngine();
+    final repo = SqliteLibraryRepository.inMemory();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    await repo.saveCachedLyrics(
+      trackId: 'track_1',
+      rawLrc: '[00:05.00] Hello world',
+      sourceLabel: 'LRCLIB SYNCED',
+      isSynced: true,
+    );
+    final cached = await repo.getCachedLyrics('track_1');
+    expect(cached?.isSynced, isTrue);
+    expect(cached?.sourceLabel, 'LRCLIB SYNCED');
+
+    final controller = container.read(playerControllerProvider.notifier);
+    final rawTrack = AudioTrack.fromFilePath(
+      r'C:\Users\demo\Downloads\01. Chopin_Etude [Official Video].m4a',
+    );
+    expect(rawTrack.album, 'Single / Local');
+
+    await controller.loadTracks([rawTrack]);
+    final edited = rawTrack.copyWith(
+      title: 'Étude Op. 10, No. 3 in E Major',
+      artist: 'Frédéric Chopin (Sviatoslav Richter)',
+      album: 'Chopin: Études',
+      genre: 'Classical',
+    );
+    await controller.updateTrackMetadata(edited, writeToFile: false);
+
+    final state = container.read(playerControllerProvider);
+    expect(state.currentTrack?.title, 'Étude Op. 10, No. 3 in E Major');
+    expect(state.currentTrack?.genre, 'Classical');
+  });
+
+  testWidgets('Lyrics tab displays synced lyrics panel cleanly',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('DISCOVER'), findsNothing);
+    await tester.tap(find.text('LYRICS'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('SYNCED LYRICS'), findsOneWidget);
+    expect(find.text('NO TRACK PLAYING'), findsOneWidget);
+  });
+
+  test('InstrumentalDetector separates classical/instrumental from vocal tracks',
+      () {
+    final chopin = AudioTrack.fromFilePath(
+      r'C:\Users\demo\Downloads\Chopin F. Etude in E major Op.10 No.3.m4a',
+    ).copyWith(artist: 'Sviatoslav Richter');
+    final pianoCover = AudioTrack.fromFilePath(
+      r'C:\Music\River Flows In You (Piano Ver).flac',
+    );
+    final vietInst = AudioTrack.fromFilePath(
+      r'C:\Music\Nhạc Trịnh Không Lời.mp3',
+    );
+    final vocalCpop = AudioTrack.fromFilePath(
+      r'C:\Music\告五人 Accusefive - 愛人錯過.flac',
+    ).copyWith(genre: 'Indie Pop');
+    final vocalVpop = AudioTrack.fromFilePath(
+      r'C:\Music\Đen - Mang Tiền Về Cho Mẹ.flac',
+    ).copyWith(genre: 'Hip-Hop');
+
+    expect(InstrumentalDetector.isLikelyInstrumental(chopin), isTrue);
+    expect(InstrumentalDetector.isLikelyInstrumental(pianoCover), isTrue);
+    expect(InstrumentalDetector.isLikelyInstrumental(vietInst), isTrue);
+    expect(InstrumentalDetector.isLikelyInstrumental(vocalCpop), isFalse);
+    expect(InstrumentalDetector.isLikelyInstrumental(vocalVpop), isFalse);
+  });
+
+  test('ParsedLyrics supports timing offset and bilingual translation alignment',
+      () async {
+    const origLrc = '''
+[00:10.00] 走過路過沒遇過
+[00:20.00] 回頭轉頭還是錯
+''';
+    const viLrc = '''
+[00:10.00] Đi ngang lướt qua chưa từng gặp
+[00:20.00] Ngoảnh đầu quay lại vẫn là sai
+''';
+
+    final parsed = LrcParser.parse(
+      origLrc,
+      sourceLabel: 'LRCLIB SYNCED',
+      offsetMs: 2000,
+      rawTranslatedLrc: viLrc,
+    );
+    // With +2s offset, playback at 00:08.50 triggers the 00:10.00 line.
+    expect(
+      parsed.activeLineIndexAt(const Duration(seconds: 8, milliseconds: 500)),
+      0,
+    );
+    expect(parsed.hasTranslation, isTrue);
+    expect(parsed.translationForIndex(0), 'Đi ngang lướt qua chưa từng gặp');
+    expect(parsed.translationForIndex(1), 'Ngoảnh đầu quay lại vẫn là sai');
+
+    // Verify SQLite persists instrumental flag, offsetMs, and translatedLrc.
+    final repo = SqliteLibraryRepository.inMemory();
+    addTearDown(repo.dispose);
+    await repo.saveCachedLyrics(
+      trackId: 't_bilingual',
+      rawLrc: origLrc,
+      sourceLabel: 'LRCLIB SYNCED',
+      isSynced: true,
+      isInstrumental: false,
+      offsetMs: -500,
+      translatedLrc: viLrc,
+    );
+    final saved = await repo.getCachedLyrics('t_bilingual');
+    expect(saved?.offsetMs, -500);
+    expect(saved?.translatedLrc, contains('Ngoảnh đầu quay lại'));
+  });
+
+  test('NetEaseLyricsProvider parses search songs, synced LRC, and instrumentals',
+      () {
+    const searchJson = '''
+    {
+      "result": {
+        "songs": [
+          {
+            "id": 1368754688,
+            "name": "愛人錯過",
+            "duration": 292000,
+            "artists": [{"name": "告五人"}],
+            "album": {"name": "我肯定在幾百年前就說過愛你"}
+          }
+        ]
+      }
+    }
+    ''';
+    final songs = NetEaseLyricsProvider.parseSearchResponse(searchJson);
+    expect(songs.length, 1);
+    expect(songs.first.songId, 1368754688);
+    expect(songs.first.artist, '告五人');
+    expect(songs.first.durationSeconds, 292);
+
+    const syncedJson = '{"lrc": {"lyric": "[00:15.20] 我肯定在幾百年前就說過愛你"}}';
+    final payload = NetEaseLyricsProvider.parseLyricResponse(syncedJson);
+    expect(payload.isInstrumental, isFalse);
+    expect(payload.syncedLrc, contains('00:15.20'));
+
+    const instJson = '{"nolyric": true, "lrc": {"lyric": ""}}';
+    final instPayload = NetEaseLyricsProvider.parseLyricResponse(instJson);
+    expect(instPayload.isInstrumental, isTrue);
   });
 }

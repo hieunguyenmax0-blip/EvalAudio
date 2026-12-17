@@ -5,7 +5,28 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:sqlite3/sqlite3.dart';
 
-/// Persistence contract for EvalAudio's local music library and state.
+/// Cached lyrics payload stored inside SQLite.
+class CachedLyricsRecord {
+  const CachedLyricsRecord({
+    required this.trackId,
+    required this.rawLrc,
+    required this.sourceLabel,
+    required this.isSynced,
+    this.isInstrumental = false,
+    this.offsetMs = 0,
+    this.translatedLrc,
+  });
+
+  final String trackId;
+  final String rawLrc;
+  final String sourceLabel;
+  final bool isSynced;
+  final bool isInstrumental;
+  final int offsetMs;
+  final String? translatedLrc;
+}
+
+/// Persistence contract for EvalAudio's local music library, lyrics & state.
 abstract class LibraryRepository {
   Future<void> initialize();
   Future<List<AudioTrack>> getAllTracks();
@@ -16,22 +37,41 @@ abstract class LibraryRepository {
   Future<void> removeWatchedFolder(String folderPath);
   Future<String?> getSetting(String key);
   Future<void> setSetting(String key, String value);
+  Future<CachedLyricsRecord?> getCachedLyrics(String trackId);
+  Future<void> saveCachedLyrics({
+    required String trackId,
+    required String rawLrc,
+    required String sourceLabel,
+    required bool isSynced,
+    bool isInstrumental = false,
+    int offsetMs = 0,
+    String? translatedLrc,
+  });
   Future<String?> getCoverCacheDirectory();
+  Future<String?> getDownloadsDirectory();
   Future<void> dispose();
 }
 
 /// Native SQLite implementation (WAL mode + batched transactions + schema
 /// migrations) for fast, persistent local-first Hi-Res libraries.
 class SqliteLibraryRepository implements LibraryRepository {
-  SqliteLibraryRepository({Database? database, String? coverCacheDir})
-      : _db = database,
-        _coverCacheDir = coverCacheDir;
+  SqliteLibraryRepository({
+    Database? database,
+    String? coverCacheDir,
+    String? downloadsDir,
+  })  : _db = database,
+        _coverCacheDir = coverCacheDir,
+        _downloadsDir = downloadsDir;
 
   /// Creates an in-memory SQLite instance ideal for fast unit/integration tests.
-  factory SqliteLibraryRepository.inMemory({String? coverCacheDir}) {
+  factory SqliteLibraryRepository.inMemory({
+    String? coverCacheDir,
+    String? downloadsDir,
+  }) {
     final repo = SqliteLibraryRepository(
       database: sqlite3.openInMemory(),
       coverCacheDir: coverCacheDir,
+      downloadsDir: downloadsDir,
     );
     repo._migrate(repo._db!);
     return repo;
@@ -39,6 +79,7 @@ class SqliteLibraryRepository implements LibraryRepository {
 
   Database? _db;
   String? _coverCacheDir;
+  String? _downloadsDir;
   bool _initialized = false;
 
   Database get _requireDb {
@@ -61,7 +102,9 @@ class SqliteLibraryRepository implements LibraryRepository {
 
       final dbPath = p.join(supportDir.path, 'eval_audio_library.db');
       _coverCacheDir ??= p.join(supportDir.path, 'cover_cache');
+      _downloadsDir ??= p.join(supportDir.path, 'eval_downloads');
       await Directory(_coverCacheDir!).create(recursive: true);
+      await Directory(_downloadsDir!).create(recursive: true);
 
       final db = sqlite3.open(dbPath);
       db.execute('PRAGMA journal_mode = WAL;');
@@ -95,7 +138,6 @@ class SqliteLibraryRepository implements LibraryRepository {
       );
     ''');
 
-    // Non-destructive migration for existing Week 2 databases missing `genre`.
     final columns = db.select('PRAGMA table_info(tracks);');
     final hasGenreColumn = columns.any((col) => col['name'] == 'genre');
     if (!hasGenreColumn) {
@@ -120,6 +162,37 @@ class SqliteLibraryRepository implements LibraryRepository {
         value TEXT NOT NULL
       );
     ''');
+
+    db.execute('''
+      CREATE TABLE IF NOT EXISTS lyrics_cache (
+        track_id TEXT PRIMARY KEY,
+        raw_lrc TEXT NOT NULL,
+        source_label TEXT NOT NULL,
+        is_synced INTEGER NOT NULL,
+        is_instrumental INTEGER NOT NULL DEFAULT 0,
+        offset_ms INTEGER NOT NULL DEFAULT 0,
+        translated_lrc TEXT,
+        updated_at_ms INTEGER NOT NULL
+      );
+    ''');
+
+    final lyricCols = db.select('PRAGMA table_info(lyrics_cache);');
+    final lyricColNames = lyricCols.map((c) => c['name'] as String).toSet();
+    if (!lyricColNames.contains('is_instrumental')) {
+      db.execute(
+        'ALTER TABLE lyrics_cache ADD COLUMN is_instrumental INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!lyricColNames.contains('offset_ms')) {
+      db.execute(
+        'ALTER TABLE lyrics_cache ADD COLUMN offset_ms INTEGER NOT NULL DEFAULT 0;',
+      );
+    }
+    if (!lyricColNames.contains('translated_lrc')) {
+      db.execute(
+        'ALTER TABLE lyrics_cache ADD COLUMN translated_lrc TEXT;',
+      );
+    }
   }
 
   @override
@@ -275,9 +348,81 @@ class SqliteLibraryRepository implements LibraryRepository {
   }
 
   @override
+  Future<CachedLyricsRecord?> getCachedLyrics(String trackId) async {
+    await initialize();
+    final rows = _requireDb.select(
+      '''
+      SELECT track_id, raw_lrc, source_label, is_synced,
+             is_instrumental, offset_ms, translated_lrc
+      FROM lyrics_cache
+      WHERE track_id = ?
+      LIMIT 1;
+      ''',
+      [trackId],
+    );
+    if (rows.isEmpty) return null;
+    final row = rows.first;
+    return CachedLyricsRecord(
+      trackId: row['track_id'] as String,
+      rawLrc: row['raw_lrc'] as String,
+      sourceLabel: row['source_label'] as String,
+      isSynced: (row['is_synced'] as int) == 1,
+      isInstrumental: ((row['is_instrumental'] as int?) ?? 0) == 1,
+      offsetMs: (row['offset_ms'] as int?) ?? 0,
+      translatedLrc: row['translated_lrc'] as String?,
+    );
+  }
+
+  @override
+  Future<void> saveCachedLyrics({
+    required String trackId,
+    required String rawLrc,
+    required String sourceLabel,
+    required bool isSynced,
+    bool isInstrumental = false,
+    int offsetMs = 0,
+    String? translatedLrc,
+  }) async {
+    await initialize();
+    _requireDb.execute(
+      '''
+      INSERT INTO lyrics_cache (
+        track_id, raw_lrc, source_label, is_synced,
+        is_instrumental, offset_ms, translated_lrc, updated_at_ms
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(track_id) DO UPDATE SET
+        raw_lrc = excluded.raw_lrc,
+        source_label = excluded.source_label,
+        is_synced = excluded.is_synced,
+        is_instrumental = excluded.is_instrumental,
+        offset_ms = excluded.offset_ms,
+        translated_lrc = excluded.translated_lrc,
+        updated_at_ms = excluded.updated_at_ms;
+      ''',
+      [
+        trackId,
+        rawLrc,
+        sourceLabel,
+        isSynced ? 1 : 0,
+        isInstrumental ? 1 : 0,
+        offsetMs,
+        translatedLrc,
+        DateTime.now().millisecondsSinceEpoch,
+      ],
+    );
+  }
+
+  @override
   Future<String?> getCoverCacheDirectory() async {
     await initialize();
     return _coverCacheDir;
+  }
+
+  @override
+  Future<String?> getDownloadsDirectory() async {
+    await initialize();
+    return _downloadsDir;
   }
 
   @override
@@ -293,6 +438,7 @@ class InMemoryLibraryRepository implements LibraryRepository {
   final Map<String, AudioTrack> _tracks = {};
   final Set<String> _folders = {};
   final Map<String, String> _settings = {};
+  final Map<String, CachedLyricsRecord> _lyrics = {};
 
   @override
   Future<void> initialize() async {}
@@ -331,7 +477,35 @@ class InMemoryLibraryRepository implements LibraryRepository {
       _settings[key] = value;
 
   @override
+  Future<CachedLyricsRecord?> getCachedLyrics(String trackId) async =>
+      _lyrics[trackId];
+
+  @override
+  Future<void> saveCachedLyrics({
+    required String trackId,
+    required String rawLrc,
+    required String sourceLabel,
+    required bool isSynced,
+    bool isInstrumental = false,
+    int offsetMs = 0,
+    String? translatedLrc,
+  }) async {
+    _lyrics[trackId] = CachedLyricsRecord(
+      trackId: trackId,
+      rawLrc: rawLrc,
+      sourceLabel: sourceLabel,
+      isSynced: isSynced,
+      isInstrumental: isInstrumental,
+      offsetMs: offsetMs,
+      translatedLrc: translatedLrc,
+    );
+  }
+
+  @override
   Future<String?> getCoverCacheDirectory() async => null;
+
+  @override
+  Future<String?> getDownloadsDirectory() async => null;
 
   @override
   Future<void> dispose() async {}

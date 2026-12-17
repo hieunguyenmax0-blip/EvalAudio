@@ -3,9 +3,10 @@ import 'dart:io';
 import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:crypto/crypto.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
+import 'package:eval_audio/core/metadata/filename_cleaner.dart';
 import 'package:path/path.dart' as p;
 
-/// Extracts real tags & deduplicated album cover art from local audio files.
+/// Extracts & writes real audio tags and deduplicated SHA-1 cover art.
 /// Safe to execute inside a background Dart [Isolate].
 abstract final class MetadataExtractor {
   static AudioTrack extractSync(
@@ -25,12 +26,16 @@ abstract final class MetadataExtractor {
 
     try {
       final meta = readMetadata(file, getImage: coverCacheDir != null);
-      final title = _nonEmpty(meta.title) ?? fallback.title;
+      final rawTitle = _nonEmpty(meta.title);
+      final title = rawTitle != null
+          ? FilenameCleaner.cleanTitleOrName(rawTitle)
+          : fallback.title;
       final artist = _nonEmpty(meta.artist) ??
           _nonEmpty(meta.albumArtist) ??
           fallback.artist;
       final album = _nonEmpty(meta.album) ?? fallback.album;
-      final genre = meta.genres.isNotEmpty ? _nonEmpty(meta.genres.first) : null;
+      final genre =
+          meta.genres.isNotEmpty ? _nonEmpty(meta.genres.first) : null;
 
       String? coverArtPath;
       if (coverCacheDir != null && meta.pictures.isNotEmpty) {
@@ -50,8 +55,41 @@ abstract final class MetadataExtractor {
         fileModifiedMs: modifiedMs,
       );
     } catch (_) {
-      // Gracefully fall back to filename heuristics when tags are missing/corrupt.
       return fallback.copyWith(fileModifiedMs: modifiedMs);
+    }
+  }
+
+  /// Writes edited metadata fields (and optional cover art) back into supported
+  /// local audio containers (MP3, FLAC, M4A/MP4, WAV, APE). Returns `true` if
+  /// written successfully, or `false` if container writing is unsupported/locked.
+  static bool writeTagsToFile(AudioTrack track) {
+    if (track.isRemoteStream) return false;
+    final file = File(track.path);
+    if (!file.existsSync()) return false;
+
+    try {
+      updateMetadata(file, (tag) {
+        tag.setTitle(track.title);
+        tag.setArtist(track.artist);
+        tag.setAlbum(track.album);
+        if (track.genre != null && track.genre!.trim().isNotEmpty) {
+          tag.setGenres([track.genre!.trim()]);
+        }
+        if (track.coverArtPath != null && !track.isRemoteCoverArt) {
+          final coverFile = File(track.coverArtPath!);
+          if (coverFile.existsSync()) {
+            final bytes = coverFile.readAsBytesSync();
+            final ext = p.extension(coverFile.path).toLowerCase();
+            final mime = ext == '.png' ? 'image/png' : 'image/jpeg';
+            tag.setPictures([Picture(bytes, mime, PictureType.coverFront)]);
+          }
+        }
+      });
+      return true;
+    } catch (_) {
+      // Some files may be currently locked by libmpv or use unsupported tags;
+      // SQLite still keeps the user's edited metadata safely.
+      return false;
     }
   }
 

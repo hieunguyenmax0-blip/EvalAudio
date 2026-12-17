@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
+import 'package:eval_audio/features/player/widgets/tag_editor_dialog.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
 import 'package:flutter/material.dart';
@@ -136,6 +137,7 @@ class _QueueLibraryCardState extends ConsumerState<QueueLibraryCard> {
                     isSelected: isSelected,
                     isPlaying: isSelected && state.isPlaying,
                     onTap: () => controller.playFromFilteredLibrary(index),
+                    onEditTag: () => QuickTagEditorDialog.show(context, track),
                   );
                 },
               ),
@@ -460,6 +462,7 @@ class _QueueRow extends StatelessWidget {
     required this.isSelected,
     required this.isPlaying,
     required this.onTap,
+    required this.onEditTag,
   });
 
   final int index;
@@ -467,6 +470,7 @@ class _QueueRow extends StatelessWidget {
   final bool isSelected;
   final bool isPlaying;
   final VoidCallback onTap;
+  final VoidCallback onEditTag;
 
   @override
   Widget build(BuildContext context) {
@@ -581,6 +585,24 @@ class _QueueRow extends StatelessWidget {
                 ),
               ),
             ),
+            if (!track.isRemoteStream) ...[
+              const SizedBox(width: 4),
+              Tooltip(
+                message: 'Auto-Tag / Edit Metadata',
+                child: InkWell(
+                  onTap: onEditTag,
+                  borderRadius: BorderRadius.circular(6),
+                  child: const Padding(
+                    padding: EdgeInsets.all(5),
+                    child: Icon(
+                      Icons.edit_outlined,
+                      size: 14,
+                      color: EvalColors.textMuted,
+                    ),
+                  ),
+                ),
+              ),
+            ],
           ],
         ),
       ),

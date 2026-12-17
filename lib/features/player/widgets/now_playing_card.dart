@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
+import 'package:eval_audio/features/player/widgets/tag_editor_dialog.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
 import 'package:eval_audio/ui/widgets/dot_matrix_disc.dart';
@@ -28,40 +29,90 @@ class _NowPlayingCardState extends ConsumerState<NowPlayingCard> {
     final controller = ref.read(playerControllerProvider.notifier);
     final track = state.currentTrack;
     final coverPath = track?.coverArtPath;
-    final hasValidCover =
-        coverPath != null && coverPath.isNotEmpty && File(coverPath).existsSync();
+    final isRemoteCover = track?.isRemoteCoverArt ?? false;
+    final hasValidCover = coverPath != null &&
+        coverPath.isNotEmpty &&
+        (isRemoteCover || File(coverPath).existsSync());
 
-    final artworkWidget = GestureDetector(
-      onTap: hasValidCover
-          ? () => setState(() => _preferDotDisc = !_preferDotDisc)
-          : null,
-      child: Tooltip(
-        message: hasValidCover
-            ? (_preferDotDisc
-                ? 'Tap to show Cover Art'
-                : 'Tap to show Dot-Matrix Disc')
-            : 'Dot-Matrix Turntable',
-        child: hasValidCover && !_preferDotDisc
-            ? _CoverArtFrame(
-                coverPath: coverPath,
-                size: widget.compact ? 152 : 168,
-                isPlaying: state.isPlaying,
-                badge: track!.extension,
-              )
-            : DotMatrixDisc(
-                isPlaying: state.isPlaying,
-                size: widget.compact ? 152 : 168,
-                centerLabel: track?.extension ?? 'EVAL',
-              ),
-      ),
-    );
+    final discSize = widget.compact ? 152.0 : 168.0;
+    final coreVisual = hasValidCover && !_preferDotDisc
+        ? _CoverArtFrame(
+            coverPath: coverPath,
+            isRemote: isRemoteCover,
+            size: discSize,
+            isPlaying: state.isPlaying,
+            badge: track!.extension,
+          )
+        : DotMatrixDisc(
+            isPlaying: state.isPlaying,
+            size: discSize,
+            centerLabel: track?.extension ?? 'EVAL',
+          );
+
+    // Only attach toggle tooltip when cover art exists so hover never obscures
+    // the rotating Dot-Matrix turntable disc.
+    final Widget artworkWidget = hasValidCover
+        ? GestureDetector(
+            onTap: () => setState(() => _preferDotDisc = !_preferDotDisc),
+            child: Tooltip(
+              message: _preferDotDisc
+                  ? 'Tap to show Cover Art'
+                  : 'Tap to show Dot-Matrix Disc',
+              child: coreVisual,
+            ),
+          )
+        : coreVisual;
 
     return BentoCard(
       label: 'Now Playing',
       isActive: state.isPlaying,
-      trailing: _StatusBadge(
-        isPlaying: state.isPlaying,
-        isLossless: track?.isLossless ?? false,
+      trailing: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (track != null && !track.isRemoteStream) ...[
+            Tooltip(
+              message: 'Auto-Tag, Fix Title/Artist & Cover Art',
+              child: InkWell(
+                onTap: () => QuickTagEditorDialog.show(context, track),
+                borderRadius: BorderRadius.circular(8),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: EvalColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: EvalColors.border),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.auto_fix_high_rounded,
+                        size: 12,
+                        color: EvalColors.textSecondary,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        'TAG',
+                        style: EvalTheme.monoStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                          color: EvalColors.textSecondary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+          ],
+          _StatusBadge(
+            isPlaying: state.isPlaying,
+            isLossless: track?.isLossless ?? false,
+            isStream: track?.isRemoteStream ?? false,
+          ),
+        ],
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -93,18 +144,26 @@ class _NowPlayingCardState extends ConsumerState<NowPlayingCard> {
 class _CoverArtFrame extends StatelessWidget {
   const _CoverArtFrame({
     required this.coverPath,
+    required this.isRemote,
     required this.size,
     required this.isPlaying,
     required this.badge,
   });
 
   final String coverPath;
+  final bool isRemote;
   final double size;
   final bool isPlaying;
   final String badge;
 
   @override
   Widget build(BuildContext context) {
+    final fallback = DotMatrixDisc(
+      isPlaying: isPlaying,
+      size: size,
+      centerLabel: badge,
+    );
+
     return Container(
       width: size,
       height: size,
@@ -120,15 +179,17 @@ class _CoverArtFrame extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Image.file(
-            File(coverPath),
-            fit: BoxFit.cover,
-            errorBuilder: (_, _, _) => DotMatrixDisc(
-              isPlaying: isPlaying,
-              size: size,
-              centerLabel: badge,
-            ),
-          ),
+          isRemote
+              ? Image.network(
+                  coverPath,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => fallback,
+                )
+              : Image.file(
+                  File(coverPath),
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, _, _) => fallback,
+                ),
           Positioned(
             right: 8,
             bottom: 8,
@@ -159,16 +220,18 @@ class _StatusBadge extends StatelessWidget {
   const _StatusBadge({
     required this.isPlaying,
     required this.isLossless,
+    required this.isStream,
   });
 
   final bool isPlaying;
   final bool isLossless;
+  final bool isStream;
 
   @override
   Widget build(BuildContext context) {
-    final text = isLossless
-        ? 'LOSSLESS'
-        : (isPlaying ? 'ACTIVE' : 'STANDBY');
+    final text = isStream
+        ? (isLossless ? 'LIVE FLAC' : 'LIVE STREAM')
+        : (isLossless ? 'LOSSLESS' : (isPlaying ? 'ACTIVE' : 'STANDBY'));
     final color = isLossless
         ? EvalColors.hiResGold
         : (isPlaying ? EvalColors.accent : EvalColors.textSecondary);
@@ -222,7 +285,7 @@ class _TrackIdentity extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         Text(
-          track?.artist ?? 'Drop FLAC, WAV, or MP3 files anywhere to start',
+          track?.artist ?? 'Drop local FLAC, WAV, or MP3 files anywhere to start',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           textAlign: textAlign,
@@ -241,7 +304,7 @@ class _TrackIdentity extends StatelessWidget {
           ),
           child: Text(
             track != null
-                ? '${track.album.toUpperCase()}  •  TRACK ${state.currentIndex + 1}/${state.queue.length}'
+                ? '${track.album.toUpperCase()}  •  ${track.isRemoteStream ? 'OPEN STREAM' : 'TRACK ${state.currentIndex + 1}/${state.queue.length}'}'
                 : 'ONE CORE  •  ADAPTIVE SKINS',
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -279,7 +342,8 @@ class _SeekSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final totalMs = state.duration.inMilliseconds;
-    final canSeek = state.hasTrack && totalMs > 0;
+    final canSeek =
+        state.hasTrack && totalMs > 0 && !(state.currentTrack?.isRemoteStream ?? false);
     final trackSeed = state.currentTrack?.id ?? 'eval_audio_standby';
 
     return Column(
@@ -287,7 +351,7 @@ class _SeekSection extends StatelessWidget {
         DotMatrixWaveform(
           progress: state.progress,
           isPlaying: state.isPlaying,
-          enabled: canSeek,
+          enabled: canSeek || state.isPlaying,
           trackSeed: trackSeed,
           onSeekRatio: canSeek
               ? (ratio) {
@@ -314,7 +378,7 @@ class _SeekSection extends StatelessWidget {
                 showInactiveDots: false,
               ),
               DotMatrixDisplay(
-                text: _formatDuration(state.duration),
+                text: totalMs > 0 ? _formatDuration(state.duration) : 'LIVE',
                 dotRadius: 1.15,
                 dotSpacing: 2.9,
                 charSpacing: 4.0,

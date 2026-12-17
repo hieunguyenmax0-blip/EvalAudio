@@ -8,6 +8,9 @@ import 'package:eval_audio/core/audio/smart_shuffle.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
 import 'package:eval_audio/core/library/local_scanner.dart';
+import 'package:eval_audio/core/lyrics/lyrics_service.dart';
+import 'package:eval_audio/core/metadata/metadata_extractor.dart';
+import 'package:eval_audio/core/metadata/metadata_lookup_service.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -33,6 +36,18 @@ final libraryRepositoryProvider = Provider<LibraryRepository>((ref) {
 
 final localScannerProvider = Provider<LocalAudioScanner>((ref) {
   return const LocalAudioScanner();
+});
+
+final metadataLookupProvider = Provider<MetadataLookupService>((ref) {
+  final service = MetadataLookupService();
+  ref.onDispose(service.dispose);
+  return service;
+});
+
+final lyricsServiceProvider = Provider<LyricsService>((ref) {
+  final service = LyricsService(repository: ref.read(libraryRepositoryProvider));
+  ref.onDispose(service.dispose);
+  return service;
 });
 
 /// Injectable PRNG so Smart Shuffle tests can run deterministically.
@@ -658,5 +673,33 @@ class PlayerController extends Notifier<EvalPlayerState> {
 
   void dismissError() {
     state = state.copyWith(clearError: true);
+  }
+
+  /// Saves edited/auto-tagged metadata into SQLite, updates active playback
+  /// queues without interrupting audio, and optionally writes tags to disk.
+  Future<bool> updateTrackMetadata(
+    AudioTrack updatedTrack, {
+    bool writeToFile = false,
+  }) async {
+    await _repository.upsertTracks([updatedTrack]);
+    var wroteFile = false;
+    if (writeToFile && !updatedTrack.isRemoteStream) {
+      wroteFile = MetadataExtractor.writeTagsToFile(updatedTrack);
+    }
+    if (_disposed) return wroteFile;
+
+    List<AudioTrack> replaceIn(List<AudioTrack> list) {
+      return list
+          .map((t) => t.id == updatedTrack.id ? updatedTrack : t)
+          .toList(growable: false);
+    }
+
+    state = state.copyWith(
+      libraryTracks: replaceIn(state.libraryTracks),
+      originalQueue: replaceIn(state.originalQueue),
+      queue: replaceIn(state.queue),
+      clearError: true,
+    );
+    return wroteFile;
   }
 }

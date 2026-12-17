@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:desktop_drop/desktop_drop.dart';
+import 'package:eval_audio/features/lyrics/lyrics_card.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/widgets/audio_specs_card.dart';
 import 'package:eval_audio/features/player/widgets/dot_matrix_clock_card.dart';
@@ -13,8 +14,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+enum EvalPanelTab {
+  library,
+  lyrics,
+}
+
 /// Adaptive root shell ("One Core, Adaptive Skins") with Dot-Grid Hardware
-/// backdrop, Windows Drag & Drop, and Media Key / Keyboard Shortcuts.
+/// backdrop, Windows Drag & Drop, Media Keys, and Synced Lyrics.
 class AdaptivePlayerShell extends ConsumerStatefulWidget {
   const AdaptivePlayerShell({super.key});
 
@@ -27,6 +33,7 @@ class AdaptivePlayerShell extends ConsumerStatefulWidget {
 
 class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
   bool _isDraggingOver = false;
+  EvalPanelTab _activeTab = EvalPanelTab.library;
 
   KeyEventResult _handleGlobalKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
@@ -89,6 +96,14 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
     return KeyEventResult.ignored;
   }
 
+  Widget _buildActiveRightPanel({required bool isDesktop}) {
+    final height = isDesktop ? 420.0 : 320.0;
+    return switch (_activeTab) {
+      EvalPanelTab.library => QueueLibraryCard(maxListHeight: height),
+      EvalPanelTab.lyrics => LyricsCard(maxHeight: height),
+    };
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(playerControllerProvider);
@@ -107,6 +122,7 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
               .where((path) => path.isNotEmpty)
               .toList(growable: false);
           if (paths.isNotEmpty) {
+            setState(() => _activeTab = EvalPanelTab.library);
             unawaited(controller.importDroppedPaths(paths));
           }
         },
@@ -120,6 +136,14 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
                     builder: (context, constraints) {
                       final isDesktop = constraints.maxWidth >=
                           AdaptivePlayerShell.desktopBreakpoint;
+                      final tabSwitcher = _PanelTabBar(
+                        activeTab: _activeTab,
+                        onTabSelected: (tab) =>
+                            setState(() => _activeTab = tab),
+                      );
+                      final activePanel =
+                          _buildActiveRightPanel(isDesktop: isDesktop);
+
                       return Padding(
                         padding: EdgeInsets.all(isDesktop ? 22 : 14),
                         child: Column(
@@ -139,8 +163,14 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
                             const SizedBox(height: 16),
                             Expanded(
                               child: isDesktop
-                                  ? const _DesktopBentoLayout()
-                                  : const _MobileBentoLayout(),
+                                  ? _DesktopBentoLayout(
+                                      tabSwitcher: tabSwitcher,
+                                      activePanel: activePanel,
+                                    )
+                                  : _MobileBentoLayout(
+                                      tabSwitcher: tabSwitcher,
+                                      activePanel: activePanel,
+                                    ),
                             ),
                           ],
                         ),
@@ -151,6 +181,104 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
                 if (_isDraggingOver) const _DropOverlay(),
               ],
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PanelTabBar extends StatelessWidget {
+  const _PanelTabBar({
+    required this.activeTab,
+    required this.onTabSelected,
+  });
+
+  final EvalPanelTab activeTab;
+  final ValueChanged<EvalPanelTab> onTabSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: EvalColors.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: EvalColors.border),
+      ),
+      child: Row(
+        children: [
+          _TabSegment(
+            icon: Icons.library_music_rounded,
+            label: 'LIBRARY',
+            selected: activeTab == EvalPanelTab.library,
+            onTap: () => onTabSelected(EvalPanelTab.library),
+          ),
+          _TabSegment(
+            icon: Icons.lyrics_rounded,
+            label: 'LYRICS',
+            selected: activeTab == EvalPanelTab.lyrics,
+            onTap: () => onTabSelected(EvalPanelTab.lyrics),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TabSegment extends StatelessWidget {
+  const _TabSegment({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    const activeColor = EvalColors.accent;
+    return Expanded(
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(10),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          padding: const EdgeInsets.symmetric(vertical: 9, horizontal: 6),
+          decoration: BoxDecoration(
+            color: selected ? activeColor.withAlpha(30) : Colors.transparent,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: selected ? activeColor.withAlpha(140) : Colors.transparent,
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 14,
+                color: selected ? activeColor : EvalColors.textSecondary,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: EvalTheme.monoStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: selected ? activeColor : EvalColors.textSecondary,
+                    letterSpacing: 1.1,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -195,7 +323,7 @@ class _DropOverlay extends StatelessWidget {
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    'Scans FLAC, WAV, ALAC, MP3 & cover art in background Isolate',
+                    'Scans FLAC, WAV, ALAC, MP3 & auto-cleans filenames in Isolate',
                     style: TextStyle(color: EvalColors.textSecondary),
                   ),
                 ],
@@ -248,7 +376,7 @@ class _TopStatusBar extends StatelessWidget {
             ),
             const SizedBox(width: 10),
             Text(
-              'v0.3',
+              'v0.4',
               style: EvalTheme.monoStyle(
                 fontSize: 11,
                 color: EvalColors.textMuted,
@@ -325,7 +453,13 @@ class _ErrorStrip extends StatelessWidget {
 }
 
 class _DesktopBentoLayout extends StatelessWidget {
-  const _DesktopBentoLayout();
+  const _DesktopBentoLayout({
+    required this.tabSwitcher,
+    required this.activePanel,
+  });
+
+  final Widget tabSwitcher;
+  final Widget activePanel;
 
   @override
   Widget build(BuildContext context) {
@@ -353,10 +487,12 @@ class _DesktopBentoLayout extends StatelessWidget {
           child: SingleChildScrollView(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: const [
-                AudioSpecsCard(),
-                SizedBox(height: 16),
-                QueueLibraryCard(maxListHeight: 420),
+              children: [
+                const AudioSpecsCard(),
+                const SizedBox(height: 14),
+                tabSwitcher,
+                const SizedBox(height: 14),
+                activePanel,
               ],
             ),
           ),
@@ -367,23 +503,31 @@ class _DesktopBentoLayout extends StatelessWidget {
 }
 
 class _MobileBentoLayout extends StatelessWidget {
-  const _MobileBentoLayout();
+  const _MobileBentoLayout({
+    required this.tabSwitcher,
+    required this.activePanel,
+  });
+
+  final Widget tabSwitcher;
+  final Widget activePanel;
 
   @override
   Widget build(BuildContext context) {
     return SingleChildScrollView(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: const [
-          NowPlayingCard(compact: true),
-          SizedBox(height: 14),
-          TransportCard(),
-          SizedBox(height: 14),
-          DotMatrixClockCard(),
-          SizedBox(height: 14),
-          AudioSpecsCard(),
-          SizedBox(height: 14),
-          QueueLibraryCard(maxListHeight: 280),
+        children: [
+          const NowPlayingCard(compact: true),
+          const SizedBox(height: 14),
+          const TransportCard(),
+          const SizedBox(height: 14),
+          const DotMatrixClockCard(),
+          const SizedBox(height: 14),
+          const AudioSpecsCard(),
+          const SizedBox(height: 14),
+          tabSwitcher,
+          const SizedBox(height: 14),
+          activePanel,
         ],
       ),
     );

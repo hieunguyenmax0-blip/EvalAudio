@@ -1,3 +1,4 @@
+import 'package:eval_audio/core/metadata/filename_cleaner.dart';
 import 'package:path/path.dart' as p;
 
 /// Technical audio parameters reported by the decoder / container.
@@ -102,31 +103,58 @@ class AudioTrack {
   final int? fileModifiedMs;
 
   /// Builds a clean fallback [AudioTrack] from a local file path when tags
-  /// are absent or unreadable.
+  /// are absent or unreadable, stripping common download filename junk.
   factory AudioTrack.fromFilePath(String filePath) {
     final normalized = p.normalize(filePath);
     final ext = p.extension(normalized).replaceFirst('.', '').toUpperCase();
     final rawName = p.basenameWithoutExtension(normalized);
     final parentDir = p.basename(p.dirname(normalized));
 
-    String parsedArtist = 'Unknown Artist';
-    String parsedTitle = rawName;
-
-    final separatorIndex = rawName.indexOf(' - ');
-    if (separatorIndex > 0 && separatorIndex + 3 < rawName.length) {
-      parsedArtist = rawName.substring(0, separatorIndex).trim();
-      parsedTitle = rawName.substring(separatorIndex + 3).trim();
-    }
+    final parsed = FilenameCleaner.parseArtistAndTitle(rawName);
+    final cleanedAlbum = FilenameCleaner.cleanAlbumFromFolder(parentDir);
 
     return AudioTrack(
       id: normalized,
       path: normalized,
-      title: parsedTitle.isEmpty ? rawName : parsedTitle,
-      artist: parsedArtist,
-      album: parentDir.isEmpty ? 'Local Library' : parentDir,
+      title: parsed.title.isEmpty ? rawName : parsed.title,
+      artist: parsed.artist,
+      album: cleanedAlbum,
       extension: ext.isEmpty ? 'AUDIO' : ext,
     );
   }
+
+  /// Creates a streamable remote [AudioTrack] (e.g. Free FLAC Radio or
+  /// Internet Archive / Audius catalog track).
+  factory AudioTrack.fromStreamUrl({
+    required String id,
+    required String url,
+    required String title,
+    required String artist,
+    required String album,
+    required String formatLabel,
+    String? genre,
+    String? artworkUrl,
+    Duration? duration,
+  }) {
+    return AudioTrack(
+      id: id,
+      path: url,
+      title: title,
+      artist: artist,
+      album: album,
+      extension: formatLabel.toUpperCase(),
+      genre: genre,
+      coverArtPath: artworkUrl,
+      duration: duration,
+    );
+  }
+
+  bool get isRemoteStream =>
+      path.startsWith('http://') || path.startsWith('https://');
+
+  bool get isRemoteCoverArt =>
+      (coverArtPath?.startsWith('http://') ?? false) ||
+      (coverArtPath?.startsWith('https://') ?? false);
 
   bool get isLossless => const {
         'FLAC',
