@@ -79,6 +79,11 @@ class AudioTrack {
     required this.album,
     required this.extension,
     this.duration,
+    this.coverArtPath,
+    this.sampleRateHz,
+    this.bitrateBps,
+    this.trackNumber,
+    this.fileModifiedMs,
   });
 
   final String id;
@@ -88,9 +93,14 @@ class AudioTrack {
   final String album;
   final String extension;
   final Duration? duration;
+  final String? coverArtPath;
+  final int? sampleRateHz;
+  final int? bitrateBps;
+  final int? trackNumber;
+  final int? fileModifiedMs;
 
-  /// Builds a clean [AudioTrack] from a local file path until full tag
-  /// extraction is added in Milestone 2.
+  /// Builds a clean fallback [AudioTrack] from a local file path when tags
+  /// are absent or unreadable.
   factory AudioTrack.fromFilePath(String filePath) {
     final normalized = p.normalize(filePath);
     final ext = p.extension(normalized).replaceFirst('.', '').toUpperCase();
@@ -100,7 +110,6 @@ class AudioTrack {
     String parsedArtist = 'Unknown Artist';
     String parsedTitle = rawName;
 
-    // Basic "Artist - Title" filename heuristic for Week 1 local files.
     final separatorIndex = rawName.indexOf(' - ');
     if (separatorIndex > 0 && separatorIndex + 3 < rawName.length) {
       parsedArtist = rawName.substring(0, separatorIndex).trim();
@@ -126,6 +135,60 @@ class AudioTrack {
         'DSF',
         'DFF',
       }.contains(extension.toUpperCase());
+
+  bool get hasCoverArt => coverArtPath != null && coverArtPath!.isNotEmpty;
+
+  String get formattedDuration {
+    final d = duration;
+    if (d == null || d.inSeconds <= 0) return '--:--';
+    final totalSeconds = d.inSeconds;
+    final hours = totalSeconds ~/ 3600;
+    final minutes = (totalSeconds % 3600) ~/ 60;
+    final seconds = totalSeconds % 60;
+    final mm = minutes.toString().padLeft(2, '0');
+    final ss = seconds.toString().padLeft(2, '0');
+    if (hours > 0) return '$hours:$mm:$ss';
+    return '$mm:$ss';
+  }
+
+  bool matchesQuery(String rawQuery) {
+    final q = rawQuery.trim().toLowerCase();
+    if (q.isEmpty) return true;
+    return title.toLowerCase().contains(q) ||
+        artist.toLowerCase().contains(q) ||
+        album.toLowerCase().contains(q) ||
+        extension.toLowerCase().contains(q);
+  }
+
+  AudioTrack copyWith({
+    String? id,
+    String? path,
+    String? title,
+    String? artist,
+    String? album,
+    String? extension,
+    Duration? duration,
+    String? coverArtPath,
+    int? sampleRateHz,
+    int? bitrateBps,
+    int? trackNumber,
+    int? fileModifiedMs,
+  }) {
+    return AudioTrack(
+      id: id ?? this.id,
+      path: path ?? this.path,
+      title: title ?? this.title,
+      artist: artist ?? this.artist,
+      album: album ?? this.album,
+      extension: extension ?? this.extension,
+      duration: duration ?? this.duration,
+      coverArtPath: coverArtPath ?? this.coverArtPath,
+      sampleRateHz: sampleRateHz ?? this.sampleRateHz,
+      bitrateBps: bitrateBps ?? this.bitrateBps,
+      trackNumber: trackNumber ?? this.trackNumber,
+      fileModifiedMs: fileModifiedMs ?? this.fileModifiedMs,
+    );
+  }
 
   @override
   bool operator ==(Object other) =>

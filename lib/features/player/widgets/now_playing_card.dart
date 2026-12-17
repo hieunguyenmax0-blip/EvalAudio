@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
@@ -6,16 +8,49 @@ import 'package:eval_audio/ui/widgets/dot_matrix_disc.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-class NowPlayingCard extends ConsumerWidget {
+class NowPlayingCard extends ConsumerStatefulWidget {
   const NowPlayingCard({super.key, this.compact = false});
 
   final bool compact;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<NowPlayingCard> createState() => _NowPlayingCardState();
+}
+
+class _NowPlayingCardState extends ConsumerState<NowPlayingCard> {
+  bool _preferDotDisc = false;
+
+  @override
+  Widget build(BuildContext context) {
     final state = ref.watch(playerControllerProvider);
     final controller = ref.read(playerControllerProvider.notifier);
     final track = state.currentTrack;
+    final coverPath = track?.coverArtPath;
+    final hasValidCover =
+        coverPath != null && coverPath.isNotEmpty && File(coverPath).existsSync();
+
+    final artworkWidget = GestureDetector(
+      onTap: hasValidCover
+          ? () => setState(() => _preferDotDisc = !_preferDotDisc)
+          : null,
+      child: Tooltip(
+        message: hasValidCover
+            ? (_preferDotDisc ? 'Tap to show Cover Art' : 'Tap to show Dot-Matrix Disc')
+            : 'Dot-Matrix Turntable',
+        child: hasValidCover && !_preferDotDisc
+            ? _CoverArtFrame(
+                coverPath: coverPath,
+                size: widget.compact ? 152 : 168,
+                isPlaying: state.isPlaying,
+                badge: track!.extension,
+              )
+            : DotMatrixDisc(
+                isPlaying: state.isPlaying,
+                size: widget.compact ? 152 : 168,
+                centerLabel: track?.extension ?? 'EVAL',
+              ),
+      ),
+    );
 
     return BentoCard(
       label: 'Now Playing',
@@ -27,14 +62,10 @@ class NowPlayingCard extends ConsumerWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (compact)
+          if (widget.compact)
             Column(
               children: [
-                DotMatrixDisc(
-                  isPlaying: state.isPlaying,
-                  size: 152,
-                  centerLabel: track?.extension ?? 'EVAL',
-                ),
+                artworkWidget,
                 const SizedBox(height: 16),
                 _TrackIdentity(state: state, centered: true),
               ],
@@ -42,17 +73,78 @@ class NowPlayingCard extends ConsumerWidget {
           else
             Row(
               children: [
-                DotMatrixDisc(
-                  isPlaying: state.isPlaying,
-                  size: 168,
-                  centerLabel: track?.extension ?? 'EVAL',
-                ),
+                artworkWidget,
                 const SizedBox(width: 24),
                 Expanded(child: _TrackIdentity(state: state, centered: false)),
               ],
             ),
           const SizedBox(height: 20),
           _SeekSection(state: state, controller: controller),
+        ],
+      ),
+    );
+  }
+}
+
+class _CoverArtFrame extends StatelessWidget {
+  const _CoverArtFrame({
+    required this.coverPath,
+    required this.size,
+    required this.isPlaying,
+    required this.badge,
+  });
+
+  final String coverPath;
+  final double size;
+  final bool isPlaying;
+  final String badge;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: isPlaying ? EvalColors.accent : EvalColors.borderActive,
+          width: 1.5,
+        ),
+        color: EvalColors.background,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          Image.file(
+            File(coverPath),
+            fit: BoxFit.cover,
+            errorBuilder: (_, _, _) => DotMatrixDisc(
+              isPlaying: isPlaying,
+              size: size,
+              centerLabel: badge,
+            ),
+          ),
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+              decoration: BoxDecoration(
+                color: EvalColors.background.withAlpha(210),
+                borderRadius: BorderRadius.circular(6),
+                border: Border.all(color: EvalColors.borderActive),
+              ),
+              child: Text(
+                badge,
+                style: EvalTheme.monoStyle(
+                  fontSize: 9.5,
+                  fontWeight: FontWeight.w700,
+                  color: isPlaying ? EvalColors.accent : EvalColors.textPrimary,
+                ),
+              ),
+            ),
+          ),
         ],
       ),
     );
@@ -183,7 +275,8 @@ class _SeekSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final totalMs = state.duration.inMilliseconds;
-    final posMs = state.position.inMilliseconds.clamp(0, totalMs > 0 ? totalMs : 0);
+    final posMs =
+        state.position.inMilliseconds.clamp(0, totalMs > 0 ? totalMs : 0);
 
     return Column(
       children: [

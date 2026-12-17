@@ -1,9 +1,16 @@
 import 'package:eval_audio/core/audio/audio_engine.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 
-/// Immutable UI-facing state of EvalAudio's player domain.
+enum LibraryFilterMode {
+  all,
+  lossless,
+  standard,
+}
+
+/// Immutable UI-facing state of EvalAudio's player and local library domain.
 class EvalPlayerState {
   const EvalPlayerState({
+    this.libraryTracks = const [],
     this.queue = const [],
     this.currentIndex = -1,
     this.isPlaying = false,
@@ -13,10 +20,16 @@ class EvalPlayerState {
     this.loopMode = EvalLoopMode.off,
     this.isShuffle = false,
     this.techSpecs = const AudioTechSpecs(),
+    this.searchQuery = '',
+    this.filterMode = LibraryFilterMode.all,
+    this.watchedFolders = const [],
+    this.lastScanElapsedMs,
     this.isScanning = false,
+    this.isHydrated = false,
     this.lastError,
   });
 
+  final List<AudioTrack> libraryTracks;
   final List<AudioTrack> queue;
   final int currentIndex;
   final bool isPlaying;
@@ -26,7 +39,12 @@ class EvalPlayerState {
   final EvalLoopMode loopMode;
   final bool isShuffle;
   final AudioTechSpecs techSpecs;
+  final String searchQuery;
+  final LibraryFilterMode filterMode;
+  final List<String> watchedFolders;
+  final int? lastScanElapsedMs;
   final bool isScanning;
+  final bool isHydrated;
   final String? lastError;
 
   AudioTrack? get currentTrack {
@@ -38,6 +56,19 @@ class EvalPlayerState {
 
   bool get hasTrack => currentTrack != null;
 
+  List<AudioTrack> get filteredLibraryTracks {
+    return libraryTracks.where((track) {
+      final matchesFilter = switch (filterMode) {
+        LibraryFilterMode.all => true,
+        LibraryFilterMode.lossless => track.isLossless,
+        LibraryFilterMode.standard => !track.isLossless,
+      };
+      return matchesFilter && track.matchesQuery(searchQuery);
+    }).toList(growable: false);
+  }
+
+  int get losslessCount => libraryTracks.where((t) => t.isLossless).length;
+
   double get progress {
     final totalMs = duration.inMilliseconds;
     if (totalMs <= 0) return 0.0;
@@ -45,6 +76,7 @@ class EvalPlayerState {
   }
 
   EvalPlayerState copyWith({
+    List<AudioTrack>? libraryTracks,
     List<AudioTrack>? queue,
     int? currentIndex,
     bool? isPlaying,
@@ -54,11 +86,17 @@ class EvalPlayerState {
     EvalLoopMode? loopMode,
     bool? isShuffle,
     AudioTechSpecs? techSpecs,
+    String? searchQuery,
+    LibraryFilterMode? filterMode,
+    List<String>? watchedFolders,
+    int? lastScanElapsedMs,
     bool? isScanning,
+    bool? isHydrated,
     String? lastError,
     bool clearError = false,
   }) {
     return EvalPlayerState(
+      libraryTracks: libraryTracks ?? this.libraryTracks,
       queue: queue ?? this.queue,
       currentIndex: currentIndex ?? this.currentIndex,
       isPlaying: isPlaying ?? this.isPlaying,
@@ -68,7 +106,12 @@ class EvalPlayerState {
       loopMode: loopMode ?? this.loopMode,
       isShuffle: isShuffle ?? this.isShuffle,
       techSpecs: techSpecs ?? this.techSpecs,
+      searchQuery: searchQuery ?? this.searchQuery,
+      filterMode: filterMode ?? this.filterMode,
+      watchedFolders: watchedFolders ?? this.watchedFolders,
+      lastScanElapsedMs: lastScanElapsedMs ?? this.lastScanElapsedMs,
       isScanning: isScanning ?? this.isScanning,
+      isHydrated: isHydrated ?? this.isHydrated,
       lastError: clearError ? null : (lastError ?? this.lastError),
     );
   }

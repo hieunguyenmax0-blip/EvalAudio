@@ -47,7 +47,9 @@ class TransportCard extends ConsumerWidget {
               ),
               _PrimaryPlayButton(
                 isPlaying: state.isPlaying,
-                onPressed: state.hasTrack ? controller.playOrPause : null,
+                onPressed: (state.hasTrack || state.filteredLibraryTracks.isNotEmpty)
+                    ? controller.playOrPause
+                    : null,
               ),
               _HardwareButton(
                 tooltip: 'Next',

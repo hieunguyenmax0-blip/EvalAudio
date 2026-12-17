@@ -39,6 +39,10 @@ dependencies:
   flutter_riverpod: ^3.3.2
   file_picker: ^13.6.3
   path: ^1.9.1
+  path_provider: ^2.1.6
+  audio_metadata_reader: ^1.8.1
+  crypto: ^3.0.8
+  sqlite3: ^3.5.2
 
 dev_dependencies:
   flutter_test:

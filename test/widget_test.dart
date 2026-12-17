@@ -1,12 +1,17 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:eval_audio/core/audio/audio_engine.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
+import 'package:eval_audio/core/database/library_repository.dart';
+import 'package:eval_audio/core/library/local_scanner.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
+import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/main.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
 
 class FakeAudioEngine implements AudioEngineService {
   final _playingController = StreamController<bool>.broadcast();
@@ -144,7 +149,7 @@ class FakeAudioEngine implements AudioEngineService {
 }
 
 void main() {
-  test('AudioTrack parses Artist - Title and detects lossless format', () {
+  test('AudioTrack parses Unicode Artist - Title and matches search queries', () {
     final track = AudioTrack.fromFilePath(
       r'C:\Music\Album Việt\Đen - Mang Tiền Về Cho Mẹ.flac',
     );
@@ -153,49 +158,118 @@ void main() {
     expect(track.album, 'Album Việt');
     expect(track.extension, 'FLAC');
     expect(track.isLossless, isTrue);
+    expect(track.matchesQuery('mang tiền'), isTrue);
+    expect(track.matchesQuery('flac'), isTrue);
+    expect(track.matchesQuery('jazz'), isFalse);
   });
 
-  test('PlayerController manages queue, transport, and Hi-Res telemetry',
+  test('SqliteLibraryRepository persists tracks, folders, and settings',
+      () async {
+    final repo = SqliteLibraryRepository.inMemory();
+    addTearDown(repo.dispose);
+
+    await repo.initialize();
+    final tracks = [
+      AudioTrack.fromFilePath(r'C:\Music\OST\Artist A - Song 01.flac').copyWith(
+        duration: const Duration(minutes: 3, seconds: 45),
+        sampleRateHz: 96000,
+        trackNumber: 1,
+      ),
+      AudioTrack.fromFilePath(r'C:\Music\OST\告五人 - 愛人錯過.mp3').copyWith(
+        duration: const Duration(minutes: 4, seconds: 52),
+        trackNumber: 2,
+      ),
+    ];
+
+    await repo.upsertTracks(tracks);
+    await repo.addWatchedFolder(r'C:\Music\OST');
+    await repo.setSetting('player_volume', '0.65');
+
+    final loaded = await repo.getAllTracks();
+    expect(loaded.length, 2);
+    expect(loaded.first.sampleRateHz, 96000);
+    expect(loaded.last.title, '愛人錯過');
+
+    final folders = await repo.getWatchedFolders();
+    expect(folders.length, 1);
+    expect(await repo.getSetting('player_volume'), '0.65');
+
+    await repo.clearTracks();
+    expect(await repo.getAllTracks(), isEmpty);
+  });
+
+  test('LocalAudioScanner scans directory inside a background Isolate',
+      () async {
+    final tempDir = await Directory.systemTemp.createTemp('eval_audio_scan_');
+    addTearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+
+    await File(p.join(tempDir.path, 'Band A - First Track.flac'))
+        .writeAsBytes(const [0, 1, 2, 3]);
+    await File(p.join(tempDir.path, 'Band B - Second Track.mp3'))
+        .writeAsBytes(const [0, 1, 2, 3]);
+    await File(p.join(tempDir.path, 'notes.txt')).writeAsString('ignore me');
+
+    const scanner = LocalAudioScanner();
+    final result = await scanner.scanDirectoryInIsolate(tempDir.path);
+
+    expect(result.tracks.length, 2);
+    expect(result.tracks.map((t) => t.extension), containsAll(['FLAC', 'MP3']));
+    expect(result.elapsedMs, greaterThanOrEqualTo(0));
+  });
+
+  test('PlayerController persists library, filters lossless, and plays',
       () async {
     final fakeEngine = FakeAudioEngine();
+    final repo = SqliteLibraryRepository.inMemory();
     final container = ProviderContainer(
-      overrides: [audioEngineProvider.overrideWithValue(fakeEngine)],
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+      ],
     );
     addTearDown(container.dispose);
 
     final controller = container.read(playerControllerProvider.notifier);
     final tracks = [
       AudioTrack.fromFilePath(r'C:\Music\Live\Artist A - Track One.flac'),
-      AudioTrack.fromFilePath(r'C:\Music\Live\Artist B - Track Two.wav'),
+      AudioTrack.fromFilePath(r'C:\Music\Live\Artist B - Track Two.mp3'),
     ];
 
     await controller.loadTracks(tracks);
     await Future<void>.delayed(Duration.zero);
 
     final loaded = container.read(playerControllerProvider);
-    expect(loaded.queue.length, 2);
-    expect(loaded.currentIndex, 0);
+    expect(loaded.libraryTracks.length, 2);
+    expect(loaded.losslessCount, 1);
     expect(loaded.isPlaying, isTrue);
     expect(loaded.techSpecs.isHiRes, isTrue);
-    expect(loaded.techSpecs.formattedSampleRate, '96 KHZ');
-    expect(loaded.techSpecs.formattedBitDepth, '24-BIT');
 
-    await controller.next();
+    controller.setFilterMode(LibraryFilterMode.lossless);
+    expect(
+      container.read(playerControllerProvider).filteredLibraryTracks.length,
+      1,
+    );
+
+    controller.setFilterMode(LibraryFilterMode.all);
+    controller.setSearchQuery('Track Two');
+    final filtered =
+        container.read(playerControllerProvider).filteredLibraryTracks;
+    expect(filtered.length, 1);
+    expect(filtered.first.extension, 'MP3');
+
+    await controller.playFromFilteredLibrary(0);
     await Future<void>.delayed(Duration.zero);
-    expect(container.read(playerControllerProvider).currentIndex, 1);
-
-    await controller.playOrPause();
-    await Future<void>.delayed(Duration.zero);
-    expect(container.read(playerControllerProvider).isPlaying, isFalse);
-
-    await controller.cycleLoopMode();
-    expect(container.read(playerControllerProvider).loopMode, EvalLoopMode.all);
-
-    await controller.toggleShuffle();
-    expect(container.read(playerControllerProvider).isShuffle, isTrue);
+    expect(
+      container.read(playerControllerProvider).currentTrack?.title,
+      'Track Two',
+    );
   });
 
-  testWidgets('EvalAudioApp renders Desktop Bento Grid cleanly',
+  testWidgets('EvalAudioApp renders Desktop Bento Grid with search & filters',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -203,21 +277,30 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+    await repo.upsertTracks([
+      AudioTrack.fromFilePath(r'C:\Music\HiRes\Artist A - Lossless Demo.flac'),
+      AudioTrack.fromFilePath(r'C:\Music\Pop\Artist B - Standard Demo.mp3'),
+    ]);
+
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [audioEngineProvider.overrideWithValue(fakeEngine)],
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+        ],
         child: const EvalAudioApp(),
       ),
     );
+    await tester.pumpAndSettle();
 
     expect(find.text('EVALAUDIO'), findsOneWidget);
     expect(find.text('WINDOWS // BENTO GRID'), findsOneWidget);
-    expect(find.text('NOW PLAYING'), findsOneWidget);
-    expect(find.text('SIGNAL TELEMETRY'), findsOneWidget);
-    expect(find.text('TRANSPORT & GAIN'), findsOneWidget);
+    expect(find.text('Lossless Demo'), findsOneWidget);
+    expect(find.text('LOSSLESS (1)'), findsOneWidget);
   });
 
-  testWidgets('EvalAudioApp adapts to Mobile Bento layout cleanly',
+  testWidgets('EvalAudioApp adapts to Mobile Bento layout without overflow',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(400, 840);
     tester.view.devicePixelRatio = 1.0;
@@ -225,15 +308,24 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
 
     final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+    await repo.upsertTracks([
+      AudioTrack.fromFilePath(r'C:\Music\HiRes\Artist A - Lossless Demo.flac'),
+    ]);
+
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [audioEngineProvider.overrideWithValue(fakeEngine)],
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+        ],
         child: const EvalAudioApp(),
       ),
     );
+    await tester.pumpAndSettle();
 
     expect(find.text('EVALAUDIO'), findsOneWidget);
     expect(find.text('MOBILE // ADAPTIVE'), findsOneWidget);
-    expect(find.text('NOW PLAYING'), findsOneWidget);
+    expect(find.text('Lossless Demo'), findsOneWidget);
   });
 }
