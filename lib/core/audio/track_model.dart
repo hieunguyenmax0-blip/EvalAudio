@@ -80,6 +80,7 @@ class AudioTrack {
     required this.extension,
     this.duration,
     this.coverArtPath,
+    this.genre,
     this.sampleRateHz,
     this.bitrateBps,
     this.trackNumber,
@@ -94,6 +95,7 @@ class AudioTrack {
   final String extension;
   final Duration? duration;
   final String? coverArtPath;
+  final String? genre;
   final int? sampleRateHz;
   final int? bitrateBps;
   final int? trackNumber;
@@ -157,6 +159,7 @@ class AudioTrack {
     return title.toLowerCase().contains(q) ||
         artist.toLowerCase().contains(q) ||
         album.toLowerCase().contains(q) ||
+        (genre?.toLowerCase().contains(q) ?? false) ||
         extension.toLowerCase().contains(q);
   }
 
@@ -169,6 +172,7 @@ class AudioTrack {
     String? extension,
     Duration? duration,
     String? coverArtPath,
+    String? genre,
     int? sampleRateHz,
     int? bitrateBps,
     int? trackNumber,
@@ -183,6 +187,7 @@ class AudioTrack {
       extension: extension ?? this.extension,
       duration: duration ?? this.duration,
       coverArtPath: coverArtPath ?? this.coverArtPath,
+      genre: genre ?? this.genre,
       sampleRateHz: sampleRateHz ?? this.sampleRateHz,
       bitrateBps: bitrateBps ?? this.bitrateBps,
       trackNumber: trackNumber ?? this.trackNumber,

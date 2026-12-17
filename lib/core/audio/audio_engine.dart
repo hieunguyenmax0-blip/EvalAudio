@@ -7,9 +7,17 @@ enum EvalLoopMode {
   one,
 }
 
+/// Loudness normalization modes mapped to libmpv ReplayGain.
+enum EvalReplayGainMode {
+  off,
+  track,
+  album,
+}
+
 /// Platform-agnostic interface separating Audio Engine logic from UI & state.
 abstract class AudioEngineService {
   Stream<bool> get playingStream;
+  Stream<bool> get completedStream;
   Stream<Duration> get positionStream;
   Stream<Duration> get durationStream;
   Stream<double> get volumeStream;
@@ -18,6 +26,14 @@ abstract class AudioEngineService {
   Stream<String> get errorStream;
 
   Future<void> setQueue(List<AudioTrack> tracks, {int initialIndex = 0});
+
+  /// Replaces the surrounding queue while keeping the currently playing track
+  /// uninterrupted (used for glitch-free Shuffle ON/OFF transitions).
+  Future<void> replaceQueueKeepingCurrent(
+    List<AudioTrack> tracks, {
+    required int currentIndex,
+  });
+
   Future<void> play();
   Future<void> pause();
   Future<void> playOrPause();
@@ -28,6 +44,15 @@ abstract class AudioEngineService {
   Future<void> jumpToIndex(int index);
   Future<void> setVolume(double volume);
   Future<void> setLoopMode(EvalLoopMode mode);
-  Future<void> setShuffle(bool enabled);
+
+  /// Configures ReplayGain loudness normalization (`off`, `track`, `album`).
+  Future<void> setReplayGainMode(EvalReplayGainMode mode);
+
+  /// Enables/disables WASAPI Exclusive bit-perfect output on Windows.
+  Future<void> setExclusiveAudio(bool enabled);
+
+  /// Sets smooth cosine transition duration in seconds (`0` = pure Gapless).
+  Future<void> setCrossfadeSeconds(int seconds);
+
   Future<void> dispose();
 }

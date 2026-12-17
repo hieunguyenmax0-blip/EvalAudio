@@ -5,6 +5,8 @@ import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
 import 'package:eval_audio/ui/widgets/dot_matrix_disc.dart';
+import 'package:eval_audio/ui/widgets/dot_matrix_display.dart';
+import 'package:eval_audio/ui/widgets/dot_matrix_waveform.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -35,7 +37,9 @@ class _NowPlayingCardState extends ConsumerState<NowPlayingCard> {
           : null,
       child: Tooltip(
         message: hasValidCover
-            ? (_preferDotDisc ? 'Tap to show Cover Art' : 'Tap to show Dot-Matrix Disc')
+            ? (_preferDotDisc
+                ? 'Tap to show Cover Art'
+                : 'Tap to show Dot-Matrix Disc')
             : 'Dot-Matrix Turntable',
         child: hasValidCover && !_preferDotDisc
             ? _CoverArtFrame(
@@ -218,7 +222,7 @@ class _TrackIdentity extends StatelessWidget {
         ),
         const SizedBox(height: 6),
         Text(
-          track?.artist ?? 'Import local FLAC, WAV, or MP3 to start',
+          track?.artist ?? 'Drop FLAC, WAV, or MP3 files anywhere to start',
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
           textAlign: textAlign,
@@ -275,39 +279,47 @@ class _SeekSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final totalMs = state.duration.inMilliseconds;
-    final posMs =
-        state.position.inMilliseconds.clamp(0, totalMs > 0 ? totalMs : 0);
+    final canSeek = state.hasTrack && totalMs > 0;
+    final trackSeed = state.currentTrack?.id ?? 'eval_audio_standby';
 
     return Column(
       children: [
-        Slider(
-          value: totalMs > 0 ? posMs / totalMs : 0.0,
-          onChanged: state.hasTrack && totalMs > 0
-              ? (value) {
+        DotMatrixWaveform(
+          progress: state.progress,
+          isPlaying: state.isPlaying,
+          enabled: canSeek,
+          trackSeed: trackSeed,
+          onSeekRatio: canSeek
+              ? (ratio) {
                   controller.seek(
-                    Duration(milliseconds: (value * totalMs).round()),
+                    Duration(milliseconds: (ratio * totalMs).round()),
                   );
                 }
               : null,
         ),
+        const SizedBox(height: 10),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 4),
           child: Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                _formatDuration(state.position),
-                style: EvalTheme.monoStyle(
-                  fontSize: 11,
-                  color: EvalColors.textSecondary,
-                ),
+              DotMatrixDisplay(
+                text: _formatDuration(state.position),
+                dotRadius: 1.15,
+                dotSpacing: 2.9,
+                charSpacing: 4.0,
+                activeColor: state.isPlaying
+                    ? EvalColors.accent
+                    : EvalColors.textPrimary,
+                showInactiveDots: false,
               ),
-              Text(
-                _formatDuration(state.duration),
-                style: EvalTheme.monoStyle(
-                  fontSize: 11,
-                  color: EvalColors.textSecondary,
-                ),
+              DotMatrixDisplay(
+                text: _formatDuration(state.duration),
+                dotRadius: 1.15,
+                dotSpacing: 2.9,
+                charSpacing: 4.0,
+                activeColor: EvalColors.textSecondary,
+                showInactiveDots: false,
               ),
             ],
           ),

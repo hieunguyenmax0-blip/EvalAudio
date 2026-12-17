@@ -30,6 +30,7 @@ abstract final class MetadataExtractor {
           _nonEmpty(meta.albumArtist) ??
           fallback.artist;
       final album = _nonEmpty(meta.album) ?? fallback.album;
+      final genre = meta.genres.isNotEmpty ? _nonEmpty(meta.genres.first) : null;
 
       String? coverArtPath;
       if (coverCacheDir != null && meta.pictures.isNotEmpty) {
@@ -40,6 +41,7 @@ abstract final class MetadataExtractor {
         title: title,
         artist: artist,
         album: album,
+        genre: genre,
         duration: meta.duration,
         coverArtPath: coverArtPath,
         sampleRateHz: meta.sampleRate,

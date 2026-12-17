@@ -43,6 +43,7 @@ dependencies:
   audio_metadata_reader: ^1.8.1
   crypto: ^3.0.8
   sqlite3: ^3.5.2
+  desktop_drop: ^0.8.0
 
 dev_dependencies:
   flutter_test:

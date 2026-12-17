@@ -20,8 +20,8 @@ abstract class LibraryRepository {
   Future<void> dispose();
 }
 
-/// Native SQLite implementation (WAL mode + batched transactions) for fast,
-/// persistent local-first Hi-Res libraries on Windows & Android.
+/// Native SQLite implementation (WAL mode + batched transactions + schema
+/// migrations) for fast, persistent local-first Hi-Res libraries.
 class SqliteLibraryRepository implements LibraryRepository {
   SqliteLibraryRepository({Database? database, String? coverCacheDir})
       : _db = database,
@@ -44,7 +44,9 @@ class SqliteLibraryRepository implements LibraryRepository {
   Database get _requireDb {
     final db = _db;
     if (db == null) {
-      throw StateError('SqliteLibraryRepository.initialize() must be called first.');
+      throw StateError(
+        'SqliteLibraryRepository.initialize() must be called first.',
+      );
     }
     return db;
   }
@@ -84,6 +86,7 @@ class SqliteLibraryRepository implements LibraryRepository {
         extension TEXT NOT NULL,
         duration_ms INTEGER,
         cover_art_path TEXT,
+        genre TEXT,
         sample_rate_hz INTEGER,
         bitrate_bps INTEGER,
         track_number INTEGER,
@@ -91,6 +94,13 @@ class SqliteLibraryRepository implements LibraryRepository {
         updated_at_ms INTEGER NOT NULL
       );
     ''');
+
+    // Non-destructive migration for existing Week 2 databases missing `genre`.
+    final columns = db.select('PRAGMA table_info(tracks);');
+    final hasGenreColumn = columns.any((col) => col['name'] == 'genre');
+    if (!hasGenreColumn) {
+      db.execute('ALTER TABLE tracks ADD COLUMN genre TEXT;');
+    }
 
     db.execute('''
       CREATE INDEX IF NOT EXISTS idx_tracks_album_track
@@ -117,7 +127,7 @@ class SqliteLibraryRepository implements LibraryRepository {
     await initialize();
     final rows = _requireDb.select('''
       SELECT id, path, title, artist, album, extension, duration_ms,
-             cover_art_path, sample_rate_hz, bitrate_bps, track_number,
+             cover_art_path, genre, sample_rate_hz, bitrate_bps, track_number,
              file_modified_ms
       FROM tracks
       ORDER BY LOWER(album) ASC,
@@ -137,6 +147,7 @@ class SqliteLibraryRepository implements LibraryRepository {
         duration:
             durationMs != null ? Duration(milliseconds: durationMs) : null,
         coverArtPath: row['cover_art_path'] as String?,
+        genre: row['genre'] as String?,
         sampleRateHz: row['sample_rate_hz'] as int?,
         bitrateBps: row['bitrate_bps'] as int?,
         trackNumber: row['track_number'] as int?,
@@ -155,9 +166,9 @@ class SqliteLibraryRepository implements LibraryRepository {
     final stmt = db.prepare('''
       INSERT INTO tracks (
         id, path, title, artist, album, extension, duration_ms,
-        cover_art_path, sample_rate_hz, bitrate_bps, track_number,
+        cover_art_path, genre, sample_rate_hz, bitrate_bps, track_number,
         file_modified_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         path = excluded.path,
         title = excluded.title,
@@ -166,6 +177,7 @@ class SqliteLibraryRepository implements LibraryRepository {
         extension = excluded.extension,
         duration_ms = excluded.duration_ms,
         cover_art_path = excluded.cover_art_path,
+        genre = excluded.genre,
         sample_rate_hz = excluded.sample_rate_hz,
         bitrate_bps = excluded.bitrate_bps,
         track_number = excluded.track_number,
@@ -185,6 +197,7 @@ class SqliteLibraryRepository implements LibraryRepository {
           t.extension,
           t.duration?.inMilliseconds,
           t.coverArtPath,
+          t.genre,
           t.sampleRateHz,
           t.bitrateBps,
           t.trackNumber,

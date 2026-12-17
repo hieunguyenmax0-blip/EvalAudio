@@ -1,13 +1,17 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:eval_audio/core/audio/audio_engine.dart';
+import 'package:eval_audio/core/audio/smart_shuffle.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
 import 'package:eval_audio/core/library/local_scanner.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/main.dart';
+import 'package:eval_audio/ui/widgets/dot_matrix_display.dart';
+import 'package:eval_audio/ui/widgets/dot_matrix_waveform.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -15,6 +19,7 @@ import 'package:path/path.dart' as p;
 
 class FakeAudioEngine implements AudioEngineService {
   final _playingController = StreamController<bool>.broadcast();
+  final _completedController = StreamController<bool>.broadcast();
   final _positionController = StreamController<Duration>.broadcast();
   final _durationController = StreamController<Duration>.broadcast();
   final _volumeController = StreamController<double>.broadcast();
@@ -27,10 +32,18 @@ class FakeAudioEngine implements AudioEngineService {
   bool isPlaying = false;
   double volume = 0.85;
   EvalLoopMode loopMode = EvalLoopMode.off;
-  bool shuffle = false;
+  EvalReplayGainMode replayGainMode = EvalReplayGainMode.off;
+  bool exclusiveAudio = false;
+  int crossfadeSeconds = 0;
+  int replaceQueueCalls = 0;
 
   @override
   Stream<bool> get playingStream => _playingController.stream;
+
+  @override
+  Stream<bool> get completedStream => _completedController.stream;
+
+  void emitCompleted() => _completedController.add(true);
 
   @override
   Stream<Duration> get positionStream => _positionController.stream;
@@ -127,18 +140,39 @@ class FakeAudioEngine implements AudioEngineService {
   }
 
   @override
+  Future<void> replaceQueueKeepingCurrent(
+    List<AudioTrack> tracks, {
+    required int currentIndex,
+  }) async {
+    replaceQueueCalls++;
+    queue = List.unmodifiable(tracks);
+    this.currentIndex = currentIndex;
+  }
+
+  @override
   Future<void> setLoopMode(EvalLoopMode mode) async {
     loopMode = mode;
   }
 
   @override
-  Future<void> setShuffle(bool enabled) async {
-    shuffle = enabled;
+  Future<void> setReplayGainMode(EvalReplayGainMode mode) async {
+    replayGainMode = mode;
+  }
+
+  @override
+  Future<void> setExclusiveAudio(bool enabled) async {
+    exclusiveAudio = enabled;
+  }
+
+  @override
+  Future<void> setCrossfadeSeconds(int seconds) async {
+    crossfadeSeconds = seconds;
   }
 
   @override
   Future<void> dispose() async {
     await _playingController.close();
+    await _completedController.close();
     await _positionController.close();
     await _durationController.close();
     await _volumeController.close();
@@ -327,5 +361,187 @@ void main() {
     expect(find.text('EVALAUDIO'), findsOneWidget);
     expect(find.text('MOBILE // ADAPTIVE'), findsOneWidget);
     expect(find.text('Lossless Demo'), findsOneWidget);
+  });
+
+  test('Shuffle keeps active track uninterrupted and reshuffles cleanly',
+      () async {
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+        shuffleRandomProvider.overrideWithValue(Random(42)),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final controller = container.read(playerControllerProvider.notifier);
+    final tracks = [
+      AudioTrack.fromFilePath(r'C:\Music\A - Track 1.flac'),
+      AudioTrack.fromFilePath(r'C:\Music\B - Track 2.flac'),
+      AudioTrack.fromFilePath(r'C:\Music\C - Track 3.flac'),
+      AudioTrack.fromFilePath(r'C:\Music\D - Track 4.flac'),
+      AudioTrack.fromFilePath(r'C:\Music\E - Track 5.flac'),
+    ];
+
+    // Start playing the LAST track (Track 5).
+    await controller.loadTracks(tracks, initialIndex: 4);
+    await Future<void>.delayed(Duration.zero);
+    expect(container.read(playerControllerProvider).currentTrack?.title, 'Track 5');
+
+    // Turn Shuffle ON while Track 5 is playing:
+    // Track 5 MUST remain the active track at index 0 with zero jump!
+    await controller.toggleShuffle();
+    final afterShuffleOn = container.read(playerControllerProvider);
+    expect(afterShuffleOn.isShuffle, isTrue);
+    expect(afterShuffleOn.currentIndex, 0);
+    expect(afterShuffleOn.currentTrack?.title, 'Track 5');
+    expect(afterShuffleOn.queue.length, 5);
+    expect(fakeEngine.replaceQueueCalls, 1);
+
+    // Advance to next shuffled track (must NOT be Track 5).
+    await controller.next();
+    await Future<void>.delayed(Duration.zero);
+    final nextShuffledTrack =
+        container.read(playerControllerProvider).currentTrack!;
+    expect(nextShuffledTrack.title, isNot('Track 5'));
+
+    // Turn Shuffle OFF: original order restored, currently playing track stays unchanged!
+    await controller.toggleShuffle();
+    final afterShuffleOff = container.read(playerControllerProvider);
+    expect(afterShuffleOff.isShuffle, isFalse);
+    expect(afterShuffleOff.currentTrack?.id, nextShuffledTrack.id);
+    expect(afterShuffleOff.queue.map((t) => t.title).toList(), [
+      'Track 1',
+      'Track 2',
+      'Track 3',
+      'Track 4',
+      'Track 5',
+    ]);
+
+    // Turn Shuffle ON + Repeat All, simulate end-of-cycle completion -> fresh shuffle!
+    await controller.toggleShuffle();
+    await controller.cycleLoopMode(); // EvalLoopMode.all
+    final trackBeforeEnd =
+        container.read(playerControllerProvider).currentTrack!.id;
+    fakeEngine.emitCompleted();
+    await Future<void>.delayed(Duration.zero);
+
+    final afterReshuffle = container.read(playerControllerProvider);
+    expect(afterReshuffle.currentIndex, 0);
+    expect(afterReshuffle.currentTrack?.id, isNot(trackBeforeEnd));
+  });
+
+  test('SmartShuffleEngine avoids back-to-back same artist when possible', () {
+    final tracks = [
+      AudioTrack.fromFilePath(r'C:\Music\A1.flac')
+          .copyWith(artist: 'Sakamoto', album: '12', genre: 'Piano'),
+      AudioTrack.fromFilePath(r'C:\Music\A2.flac')
+          .copyWith(artist: 'Sakamoto', album: '12', genre: 'Piano'),
+      AudioTrack.fromFilePath(r'C:\Music\A3.flac')
+          .copyWith(artist: 'Sakamoto', album: 'async', genre: 'Ambient'),
+      AudioTrack.fromFilePath(r'C:\Music\B1.flac')
+          .copyWith(artist: 'Hisaishi', album: 'Works', genre: 'Piano'),
+      AudioTrack.fromFilePath(r'C:\Music\C1.flac')
+          .copyWith(artist: 'Accusefive', album: 'Live', genre: 'Indie'),
+      AudioTrack.fromFilePath(r'C:\Music\D1.flac')
+          .copyWith(artist: 'Debussy', album: 'Solo', genre: 'Piano'),
+    ];
+
+    final shuffled = SmartShuffleEngine.generate(
+      tracks: tracks,
+      anchorTrack: tracks.first,
+      random: Random(7),
+    );
+
+    expect(shuffled.length, tracks.length);
+    expect(shuffled.first.id, tracks.first.id);
+    for (var i = 1; i < shuffled.length; i++) {
+      expect(shuffled[i].artist, isNot(shuffled[i - 1].artist));
+    }
+  });
+
+  test('Audiophile modes (Crossfade, ReplayGain, WASAPI) & Drag-Drop work',
+      () async {
+    final fakeEngine = FakeAudioEngine();
+    final repo = SqliteLibraryRepository.inMemory();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final controller = container.read(playerControllerProvider.notifier);
+
+    await controller.cycleCrossfade(); // 0 -> 2s
+    expect(container.read(playerControllerProvider).crossfadeSeconds, 2);
+    expect(fakeEngine.crossfadeSeconds, 2);
+
+    await controller.cycleReplayGain(); // track -> album
+    expect(
+      container.read(playerControllerProvider).replayGainMode,
+      EvalReplayGainMode.album,
+    );
+    expect(fakeEngine.replayGainMode, EvalReplayGainMode.album);
+
+    await controller.toggleExclusiveAudio();
+    expect(container.read(playerControllerProvider).exclusiveAudio, isTrue);
+    expect(fakeEngine.exclusiveAudio, isTrue);
+
+    final tempDir = await Directory.systemTemp.createTemp('eval_drop_');
+    addTearDown(() async {
+      if (await tempDir.exists()) {
+        await tempDir.delete(recursive: true);
+      }
+    });
+    final droppedFile = File(p.join(tempDir.path, 'Ryuichi - Aqua.flac'));
+    await droppedFile.writeAsBytes(const [0, 1, 2, 3]);
+
+    await controller.importDroppedPaths([droppedFile.path]);
+    final state = container.read(playerControllerProvider);
+    expect(state.libraryTracks.length, 1);
+    expect(state.currentTrack?.title, 'Aqua');
+  });
+
+  testWidgets('DotMatrixDisplay and DotMatrixWaveform render and seek on tap',
+      (WidgetTester tester) async {
+    final envA = DotMatrixWaveform.generateEnvelope('track_seed_1', 40);
+    final envB = DotMatrixWaveform.generateEnvelope('track_seed_1', 40);
+    expect(envA, equals(envB));
+    expect(envA.every((v) => v >= 0.16 && v <= 1.0), isTrue);
+
+    double? soughtRatio;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Column(
+            children: [
+              const DotMatrixDisplay(text: '17:55:08'),
+              SizedBox(
+                width: 300,
+                child: DotMatrixWaveform(
+                  progress: 0.25,
+                  isPlaying: false,
+                  enabled: true,
+                  trackSeed: 'track_seed_1',
+                  onSeekRatio: (r) => soughtRatio = r,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+
+    expect(find.byType(DotMatrixDisplay), findsOneWidget);
+    expect(find.byType(DotMatrixWaveform), findsOneWidget);
+
+    await tester.tapAt(tester.getCenter(find.byType(DotMatrixWaveform)));
+    await tester.pump();
+    expect(soughtRatio, isNotNull);
+    expect(soughtRatio!, closeTo(0.5, 0.08));
   });
 }

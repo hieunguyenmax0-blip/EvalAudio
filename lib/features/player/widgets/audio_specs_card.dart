@@ -12,6 +12,12 @@ class AudioSpecsCard extends ConsumerWidget {
     final state = ref.watch(playerControllerProvider);
     final specs = state.techSpecs;
 
+    final outputMode = state.exclusiveAudio
+        ? 'WASAPI EXCL'
+        : (state.crossfadeSeconds > 0
+            ? 'FADE ${state.crossfadeSeconds}S'
+            : (state.isPlaying ? 'GAPLESS' : 'IDLE'));
+
     return BentoCard(
       label: 'Signal Telemetry',
       isActive: specs.isHiRes && state.isPlaying,
@@ -46,8 +52,8 @@ class AudioSpecsCard extends ConsumerWidget {
           _SpecTile(label: 'CHANNELS', value: specs.formattedChannels),
           _SpecTile(
             label: 'OUTPUT',
-            value: state.isPlaying ? 'DIRECT' : 'IDLE',
-            accentValue: state.isPlaying,
+            value: outputMode,
+            accentValue: state.isPlaying || state.exclusiveAudio,
           ),
         ],
       ),

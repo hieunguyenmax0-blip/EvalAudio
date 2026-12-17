@@ -1,57 +1,207 @@
+import 'dart:async';
+
+import 'package:desktop_drop/desktop_drop.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/widgets/audio_specs_card.dart';
+import 'package:eval_audio/features/player/widgets/dot_matrix_clock_card.dart';
 import 'package:eval_audio/features/player/widgets/now_playing_card.dart';
 import 'package:eval_audio/features/player/widgets/queue_library_card.dart';
 import 'package:eval_audio/features/player/widgets/transport_card.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
+import 'package:eval_audio/ui/widgets/dot_matrix_display.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-/// Adaptive root shell ("One Core, Adaptive Skins"):
-/// - Desktop (`>= 900px`): Multi-column Bento Grid for Windows.
-/// - Mobile (`< 900px`): Vertical scrollable Bento stack for Android/iOS.
-class AdaptivePlayerShell extends ConsumerWidget {
+/// Adaptive root shell ("One Core, Adaptive Skins") with Dot-Grid Hardware
+/// backdrop, Windows Drag & Drop, and Media Key / Keyboard Shortcuts.
+class AdaptivePlayerShell extends ConsumerStatefulWidget {
   const AdaptivePlayerShell({super.key});
 
   static const double desktopBreakpoint = 900;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<AdaptivePlayerShell> createState() =>
+      _AdaptivePlayerShellState();
+}
+
+class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
+  bool _isDraggingOver = false;
+
+  KeyEventResult _handleGlobalKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+
+    final controller = ref.read(playerControllerProvider.notifier);
+    final key = event.logicalKey;
+
+    if (key == LogicalKeyboardKey.mediaPlayPause) {
+      unawaited(controller.playOrPause());
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaTrackNext) {
+      unawaited(controller.next());
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaTrackPrevious) {
+      unawaited(controller.previous());
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.mediaStop) {
+      unawaited(controller.stop());
+      return KeyEventResult.handled;
+    }
+
+    final focusedWidget = FocusManager.instance.primaryFocus?.context?.widget;
+    final isTypingInEditable = focusedWidget is EditableText;
+    if (key == LogicalKeyboardKey.space && !isTypingInEditable) {
+      unawaited(controller.playOrPause());
+      return KeyEventResult.handled;
+    }
+
+    final isCtrlPressed = HardwareKeyboard.instance.isControlPressed;
+    if (isCtrlPressed) {
+      if (key == LogicalKeyboardKey.arrowRight) {
+        unawaited(controller.next());
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowLeft) {
+        unawaited(controller.previous());
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowUp) {
+        unawaited(controller.adjustVolume(0.05));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.arrowDown) {
+        unawaited(controller.adjustVolume(-0.05));
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyS) {
+        unawaited(controller.toggleShuffle());
+        return KeyEventResult.handled;
+      }
+      if (key == LogicalKeyboardKey.keyL) {
+        unawaited(controller.cycleLoopMode());
+        return KeyEventResult.handled;
+      }
+    }
+
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final state = ref.watch(playerControllerProvider);
     final controller = ref.read(playerControllerProvider.notifier);
 
-    return Scaffold(
-      backgroundColor: EvalColors.background,
-      body: SafeArea(
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final isDesktop = constraints.maxWidth >= desktopBreakpoint;
-            return Padding(
-              padding: EdgeInsets.all(isDesktop ? 22 : 14),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _TopStatusBar(
-                    isDesktop: isDesktop,
-                    isPlaying: state.isPlaying,
+    return Focus(
+      autofocus: true,
+      onKeyEvent: _handleGlobalKeyEvent,
+      child: DropTarget(
+        onDragEntered: (_) => setState(() => _isDraggingOver = true),
+        onDragExited: (_) => setState(() => _isDraggingOver = false),
+        onDragDone: (details) {
+          setState(() => _isDraggingOver = false);
+          final paths = details.files
+              .map((item) => item.path)
+              .where((path) => path.isNotEmpty)
+              .toList(growable: false);
+          if (paths.isNotEmpty) {
+            unawaited(controller.importDroppedPaths(paths));
+          }
+        },
+        child: Scaffold(
+          backgroundColor: EvalColors.background,
+          body: DotGridBackdrop(
+            child: Stack(
+              children: [
+                SafeArea(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final isDesktop = constraints.maxWidth >=
+                          AdaptivePlayerShell.desktopBreakpoint;
+                      return Padding(
+                        padding: EdgeInsets.all(isDesktop ? 22 : 14),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            _TopStatusBar(
+                              isDesktop: isDesktop,
+                              isPlaying: state.isPlaying,
+                            ),
+                            if (state.lastError != null) ...[
+                              const SizedBox(height: 12),
+                              _ErrorStrip(
+                                message: state.lastError!,
+                                onDismiss: controller.dismissError,
+                              ),
+                            ],
+                            const SizedBox(height: 16),
+                            Expanded(
+                              child: isDesktop
+                                  ? const _DesktopBentoLayout()
+                                  : const _MobileBentoLayout(),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
                   ),
-                  if (state.lastError != null) ...[
-                    const SizedBox(height: 12),
-                    _ErrorStrip(
-                      message: state.lastError!,
-                      onDismiss: controller.dismissError,
+                ),
+                if (_isDraggingOver) const _DropOverlay(),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DropOverlay extends StatelessWidget {
+  const _DropOverlay();
+
+  @override
+  Widget build(BuildContext context) {
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: Container(
+          color: EvalColors.background.withAlpha(220),
+          padding: const EdgeInsets.all(28),
+          child: Container(
+            decoration: BoxDecoration(
+              color: EvalColors.accentSoft,
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: EvalColors.accent, width: 2),
+            ),
+            child: Center(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.file_download_outlined,
+                    size: 54,
+                    color: EvalColors.accent,
+                  ),
+                  const SizedBox(height: 14),
+                  Text(
+                    'DROP AUDIO FILES OR FOLDERS',
+                    style: EvalTheme.monoStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: EvalColors.textPrimary,
+                      letterSpacing: 2.0,
                     ),
-                  ],
-                  const SizedBox(height: 16),
-                  Expanded(
-                    child: isDesktop
-                        ? const _DesktopBentoLayout()
-                        : const _MobileBentoLayout(),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Scans FLAC, WAV, ALAC, MP3 & cover art in background Isolate',
+                    style: TextStyle(color: EvalColors.textSecondary),
                   ),
                 ],
               ),
-            );
-          },
+            ),
+          ),
         ),
       ),
     );
@@ -98,7 +248,7 @@ class _TopStatusBar extends StatelessWidget {
             ),
             const SizedBox(width: 10),
             Text(
-              'v0.1',
+              'v0.3',
               style: EvalTheme.monoStyle(
                 fontSize: 11,
                 color: EvalColors.textMuted,
@@ -191,6 +341,8 @@ class _DesktopBentoLayout extends StatelessWidget {
                 NowPlayingCard(compact: false),
                 SizedBox(height: 16),
                 TransportCard(),
+                SizedBox(height: 16),
+                DotMatrixClockCard(),
               ],
             ),
           ),
@@ -204,7 +356,7 @@ class _DesktopBentoLayout extends StatelessWidget {
               children: const [
                 AudioSpecsCard(),
                 SizedBox(height: 16),
-                QueueLibraryCard(maxListHeight: 380),
+                QueueLibraryCard(maxListHeight: 420),
               ],
             ),
           ),
@@ -226,6 +378,8 @@ class _MobileBentoLayout extends StatelessWidget {
           NowPlayingCard(compact: true),
           SizedBox(height: 14),
           TransportCard(),
+          SizedBox(height: 14),
+          DotMatrixClockCard(),
           SizedBox(height: 14),
           AudioSpecsCard(),
           SizedBox(height: 14),

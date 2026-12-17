@@ -11,6 +11,7 @@ enum LibraryFilterMode {
 class EvalPlayerState {
   const EvalPlayerState({
     this.libraryTracks = const [],
+    this.originalQueue = const [],
     this.queue = const [],
     this.currentIndex = -1,
     this.isPlaying = false,
@@ -19,6 +20,9 @@ class EvalPlayerState {
     this.volume = 0.85,
     this.loopMode = EvalLoopMode.off,
     this.isShuffle = false,
+    this.replayGainMode = EvalReplayGainMode.track,
+    this.exclusiveAudio = false,
+    this.crossfadeSeconds = 0,
     this.techSpecs = const AudioTechSpecs(),
     this.searchQuery = '',
     this.filterMode = LibraryFilterMode.all,
@@ -30,6 +34,7 @@ class EvalPlayerState {
   });
 
   final List<AudioTrack> libraryTracks;
+  final List<AudioTrack> originalQueue;
   final List<AudioTrack> queue;
   final int currentIndex;
   final bool isPlaying;
@@ -38,6 +43,9 @@ class EvalPlayerState {
   final double volume;
   final EvalLoopMode loopMode;
   final bool isShuffle;
+  final EvalReplayGainMode replayGainMode;
+  final bool exclusiveAudio;
+  final int crossfadeSeconds;
   final AudioTechSpecs techSpecs;
   final String searchQuery;
   final LibraryFilterMode filterMode;
@@ -77,6 +85,7 @@ class EvalPlayerState {
 
   EvalPlayerState copyWith({
     List<AudioTrack>? libraryTracks,
+    List<AudioTrack>? originalQueue,
     List<AudioTrack>? queue,
     int? currentIndex,
     bool? isPlaying,
@@ -85,6 +94,9 @@ class EvalPlayerState {
     double? volume,
     EvalLoopMode? loopMode,
     bool? isShuffle,
+    EvalReplayGainMode? replayGainMode,
+    bool? exclusiveAudio,
+    int? crossfadeSeconds,
     AudioTechSpecs? techSpecs,
     String? searchQuery,
     LibraryFilterMode? filterMode,
@@ -97,6 +109,7 @@ class EvalPlayerState {
   }) {
     return EvalPlayerState(
       libraryTracks: libraryTracks ?? this.libraryTracks,
+      originalQueue: originalQueue ?? this.originalQueue,
       queue: queue ?? this.queue,
       currentIndex: currentIndex ?? this.currentIndex,
       isPlaying: isPlaying ?? this.isPlaying,
@@ -105,6 +118,9 @@ class EvalPlayerState {
       volume: volume ?? this.volume,
       loopMode: loopMode ?? this.loopMode,
       isShuffle: isShuffle ?? this.isShuffle,
+      replayGainMode: replayGainMode ?? this.replayGainMode,
+      exclusiveAudio: exclusiveAudio ?? this.exclusiveAudio,
+      crossfadeSeconds: crossfadeSeconds ?? this.crossfadeSeconds,
       techSpecs: techSpecs ?? this.techSpecs,
       searchQuery: searchQuery ?? this.searchQuery,
       filterMode: filterMode ?? this.filterMode,

@@ -1,24 +1,55 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:eval_audio/core/audio/audio_engine.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:media_kit/media_kit.dart' hide AudioTrack;
 
 /// [AudioEngineService] backed by `media_kit` (`libmpv`) for Lossless / Hi-Res
-/// audio playback on Windows and Mobile.
+/// audio playback with Gapless Playback, ReplayGain, WASAPI Exclusive, and
+/// Cosine Smooth Fade transitions.
 class MediaKitAudioEngine implements AudioEngineService {
   MediaKitAudioEngine({Player? player})
       : _player = player ?? Player(configuration: const PlayerConfiguration()) {
     _bindStreams();
+    unawaited(_configureAudiophileDefaults());
   }
 
   final Player _player;
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   final StreamController<AudioTechSpecs> _specsController =
       StreamController<AudioTechSpecs>.broadcast();
+  final StreamController<int> _indexController =
+      StreamController<int>.broadcast();
+  final StreamController<double> _volumeController =
+      StreamController<double>.broadcast();
 
   List<AudioTrack> _currentQueue = const [];
   AudioTechSpecs _latestSpecs = const AudioTechSpecs();
+  bool _isMutatingQueue = false;
+
+  double _targetVolume = 0.85;
+  double _lastAppliedGain = 1.0;
+  int _crossfadeSeconds = 0;
+  int _lastTrackIndex = -1;
+  bool _applyFadeInOnCurrentTrack = false;
+  Duration _currentDuration = Duration.zero;
+
+  Future<void> _configureAudiophileDefaults() async {
+    await _setMpvProperty('gapless-audio', 'yes');
+    await _setMpvProperty('replaygain-clip', 'no');
+  }
+
+  Future<void> _setMpvProperty(String key, String value) async {
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      try {
+        await platform.setProperty(key, value);
+      } catch (_) {
+        // Ignore unsupported platform-specific mpv options gracefully.
+      }
+    }
+  }
 
   void _bindStreams() {
     _subscriptions.add(
@@ -45,14 +76,73 @@ class MediaKitAudioEngine implements AudioEngineService {
     );
 
     _subscriptions.add(
+      _player.stream.duration.listen((duration) {
+        _currentDuration = duration;
+      }),
+    );
+
+    _subscriptions.add(
+      _player.stream.position.listen(_handleFadeEnvelope),
+    );
+
+    _subscriptions.add(
       _player.stream.playlist.listen((playlist) {
-        final ext = _activeTrackExtension;
-        if (ext != null && ext != _latestSpecs.codec) {
-          _latestSpecs = _latestSpecs.copyWith(codec: ext);
-          _specsController.add(_latestSpecs);
+        if (_isMutatingQueue) return;
+
+        final index = playlist.index;
+        if (index >= 0 && index < _currentQueue.length) {
+          if (_lastTrackIndex != -1 && index != _lastTrackIndex) {
+            _applyFadeInOnCurrentTrack = _crossfadeSeconds > 0;
+          }
+          _lastTrackIndex = index;
+          _indexController.add(index);
+
+          final ext = _currentQueue[index].extension;
+          if (ext != _latestSpecs.codec) {
+            _latestSpecs = _latestSpecs.copyWith(codec: ext);
+            _specsController.add(_latestSpecs);
+          }
         }
       }),
     );
+  }
+
+  /// Applies a smooth cosine fade-out at the end of a track and cosine fade-in
+  /// at the start of the next track when crossfade is enabled (`> 0s`).
+  void _handleFadeEnvelope(Duration position) {
+    if (_crossfadeSeconds <= 0) {
+      if (_lastAppliedGain != 1.0) {
+        _lastAppliedGain = 1.0;
+        unawaited(_player.setVolume(_targetVolume * 100.0));
+      }
+      return;
+    }
+
+    final halfFadeMs = (_crossfadeSeconds * 500).clamp(500, 4000);
+    final totalMs = _currentDuration.inMilliseconds;
+    final posMs = position.inMilliseconds;
+
+    var gain = 1.0;
+
+    if (_applyFadeInOnCurrentTrack && posMs < halfFadeMs) {
+      final t = (posMs / halfFadeMs).clamp(0.0, 1.0);
+      gain = 0.5 * (1.0 - math.cos(math.pi * t));
+    } else if (_applyFadeInOnCurrentTrack && posMs >= halfFadeMs) {
+      _applyFadeInOnCurrentTrack = false;
+    }
+
+    if (totalMs > halfFadeMs * 2 && posMs > totalMs - halfFadeMs) {
+      final remainingMs = (totalMs - posMs).clamp(0, halfFadeMs);
+      final t = (remainingMs / halfFadeMs).clamp(0.0, 1.0);
+      final fadeOutGain = 0.5 * (1.0 - math.cos(math.pi * t));
+      gain = math.min(gain, fadeOutGain);
+    }
+
+    if ((gain - _lastAppliedGain).abs() >= 0.02 ||
+        (gain == 1.0 && _lastAppliedGain != 1.0)) {
+      _lastAppliedGain = gain;
+      unawaited(_player.setVolume((_targetVolume * gain).clamp(0.0, 1.0) * 100.0));
+    }
   }
 
   String? get _activeTrackExtension {
@@ -67,18 +157,19 @@ class MediaKitAudioEngine implements AudioEngineService {
   Stream<bool> get playingStream => _player.stream.playing;
 
   @override
+  Stream<bool> get completedStream => _player.stream.completed;
+
+  @override
   Stream<Duration> get positionStream => _player.stream.position;
 
   @override
   Stream<Duration> get durationStream => _player.stream.duration;
 
   @override
-  Stream<double> get volumeStream =>
-      _player.stream.volume.map((v) => (v / 100.0).clamp(0.0, 1.0));
+  Stream<double> get volumeStream => _volumeController.stream;
 
   @override
-  Stream<int> get currentIndexStream =>
-      _player.stream.playlist.map((playlist) => playlist.index);
+  Stream<int> get currentIndexStream => _indexController.stream;
 
   @override
   Stream<AudioTechSpecs> get techSpecsStream => _specsController.stream;
@@ -96,14 +187,77 @@ class MediaKitAudioEngine implements AudioEngineService {
 
     final safeIndex = initialIndex.clamp(0, tracks.length - 1);
     final mediaItems = tracks.map((t) => Media(t.path)).toList(growable: false);
+    _lastTrackIndex = safeIndex;
+    _applyFadeInOnCurrentTrack = false;
+    _lastAppliedGain = 1.0;
 
-    _latestSpecs = AudioTechSpecs(codec: tracks[safeIndex].extension);
+    _latestSpecs = AudioTechSpecs(
+      codec: tracks[safeIndex].extension,
+      sampleRateHz: tracks[safeIndex].sampleRateHz,
+      bitrateBps: tracks[safeIndex].bitrateBps?.toDouble(),
+    );
     _specsController.add(_latestSpecs);
 
+    await _player.setVolume(_targetVolume * 100.0);
     await _player.open(
       Playlist(mediaItems, index: safeIndex),
       play: true,
     );
+  }
+
+  @override
+  Future<void> replaceQueueKeepingCurrent(
+    List<AudioTrack> tracks, {
+    required int currentIndex,
+  }) async {
+    if (tracks.isEmpty) {
+      await stop();
+      return;
+    }
+
+    final safeIndex = currentIndex.clamp(0, tracks.length - 1);
+    final currentPlaylist = _player.state.playlist;
+
+    if (currentPlaylist.medias.isEmpty) {
+      _currentQueue = List.unmodifiable(tracks);
+      _lastTrackIndex = safeIndex;
+      await _player.open(
+        Playlist(
+          tracks.map((t) => Media(t.path)).toList(growable: false),
+          index: safeIndex,
+        ),
+        play: false,
+      );
+      return;
+    }
+
+    _isMutatingQueue = true;
+    try {
+      final mpvIndex = currentPlaylist.index.clamp(
+        0,
+        currentPlaylist.medias.length - 1,
+      );
+      final total = currentPlaylist.medias.length;
+
+      for (var i = total - 1; i > mpvIndex; i--) {
+        await _player.remove(i);
+      }
+      for (var i = mpvIndex - 1; i >= 0; i--) {
+        await _player.remove(i);
+      }
+      for (var i = 0; i < safeIndex; i++) {
+        await _player.add(Media(tracks[i].path));
+        await _player.move(i + 1, i);
+      }
+      for (var i = safeIndex + 1; i < tracks.length; i++) {
+        await _player.add(Media(tracks[i].path));
+      }
+
+      _currentQueue = List.unmodifiable(tracks);
+      _lastTrackIndex = safeIndex;
+    } finally {
+      _isMutatingQueue = false;
+    }
   }
 
   @override
@@ -119,7 +273,10 @@ class MediaKitAudioEngine implements AudioEngineService {
   Future<void> stop() => _player.stop();
 
   @override
-  Future<void> seek(Duration position) => _player.seek(position);
+  Future<void> seek(Duration position) async {
+    _applyFadeInOnCurrentTrack = false;
+    await _player.seek(position);
+  }
 
   @override
   Future<void> next() => _player.next();
@@ -131,8 +288,11 @@ class MediaKitAudioEngine implements AudioEngineService {
   Future<void> jumpToIndex(int index) => _player.jump(index);
 
   @override
-  Future<void> setVolume(double volume) =>
-      _player.setVolume((volume.clamp(0.0, 1.0)) * 100.0);
+  Future<void> setVolume(double volume) async {
+    _targetVolume = volume.clamp(0.0, 1.0);
+    _volumeController.add(_targetVolume);
+    await _player.setVolume((_targetVolume * _lastAppliedGain) * 100.0);
+  }
 
   @override
   Future<void> setLoopMode(EvalLoopMode mode) {
@@ -145,13 +305,37 @@ class MediaKitAudioEngine implements AudioEngineService {
   }
 
   @override
-  Future<void> setShuffle(bool enabled) => _player.setShuffle(enabled);
+  Future<void> setReplayGainMode(EvalReplayGainMode mode) {
+    final mpvValue = switch (mode) {
+      EvalReplayGainMode.off => 'no',
+      EvalReplayGainMode.track => 'track',
+      EvalReplayGainMode.album => 'album',
+    };
+    return _setMpvProperty('replaygain', mpvValue);
+  }
+
+  @override
+  Future<void> setExclusiveAudio(bool enabled) {
+    return _setMpvProperty('audio-exclusive', enabled ? 'yes' : 'no');
+  }
+
+  @override
+  Future<void> setCrossfadeSeconds(int seconds) async {
+    _crossfadeSeconds = seconds.clamp(0, 8);
+    if (_crossfadeSeconds == 0) {
+      _applyFadeInOnCurrentTrack = false;
+      _lastAppliedGain = 1.0;
+      await _player.setVolume(_targetVolume * 100.0);
+    }
+  }
 
   @override
   Future<void> dispose() async {
     for (final sub in _subscriptions) {
       await sub.cancel();
     }
+    await _volumeController.close();
+    await _indexController.close();
     await _specsController.close();
     await _player.dispose();
   }

@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:math';
 
 import 'package:eval_audio/core/audio/audio_engine.dart';
 import 'package:eval_audio/core/audio/media_kit_audio_engine.dart';
+import 'package:eval_audio/core/audio/smart_shuffle.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
 import 'package:eval_audio/core/library/local_scanner.dart';
@@ -32,12 +35,18 @@ final localScannerProvider = Provider<LocalAudioScanner>((ref) {
   return const LocalAudioScanner();
 });
 
+/// Injectable PRNG so Smart Shuffle tests can run deterministically.
+final shuffleRandomProvider = Provider<Random>((ref) => Random());
+
 final playerControllerProvider =
     NotifierProvider<PlayerController, EvalPlayerState>(PlayerController.new);
 
 /// Mediates between [AudioEngineService], [LibraryRepository], and Bento UI.
 class PlayerController extends Notifier<EvalPlayerState> {
   static const _kVolumeSettingKey = 'player_volume';
+  static const _kReplayGainSettingKey = 'replaygain_mode';
+  static const _kExclusiveAudioKey = 'wasapi_exclusive';
+  static const _kCrossfadeSecondsKey = 'crossfade_seconds';
 
   final List<StreamSubscription<dynamic>> _subscriptions = [];
   bool _disposed = false;
@@ -45,6 +54,7 @@ class PlayerController extends Notifier<EvalPlayerState> {
   AudioEngineService get _engine => ref.read(audioEngineProvider);
   LibraryRepository get _repository => ref.read(libraryRepositoryProvider);
   LocalAudioScanner get _scanner => ref.read(localScannerProvider);
+  Random get _random => ref.read(shuffleRandomProvider);
 
   @override
   EvalPlayerState build() {
@@ -66,19 +76,36 @@ class PlayerController extends Notifier<EvalPlayerState> {
       final savedTracks = await _repository.getAllTracks();
       final savedFolders = await _repository.getWatchedFolders();
       final savedVolumeRaw = await _repository.getSetting(_kVolumeSettingKey);
+      final savedRgRaw = await _repository.getSetting(_kReplayGainSettingKey);
+      final savedExclRaw = await _repository.getSetting(_kExclusiveAudioKey);
+      final savedFadeRaw = await _repository.getSetting(_kCrossfadeSecondsKey);
+
       final savedVolume =
           double.tryParse(savedVolumeRaw ?? '')?.clamp(0.0, 1.0) ?? 0.85;
+      final savedRg = EvalReplayGainMode.values.firstWhere(
+        (m) => m.name == savedRgRaw,
+        orElse: () => EvalReplayGainMode.track,
+      );
+      final savedExcl = savedExclRaw == 'true';
+      final savedFade = int.tryParse(savedFadeRaw ?? '') ?? 0;
 
       if (_disposed) return;
 
       await _engine.setVolume(savedVolume);
+      await _engine.setReplayGainMode(savedRg);
+      await _engine.setExclusiveAudio(savedExcl);
+      await _engine.setCrossfadeSeconds(savedFade);
       if (_disposed) return;
 
       state = state.copyWith(
         libraryTracks: savedTracks,
+        originalQueue: savedTracks,
         queue: savedTracks,
         watchedFolders: savedFolders,
         volume: savedVolume,
+        replayGainMode: savedRg,
+        exclusiveAudio: savedExcl,
+        crossfadeSeconds: savedFade,
         isHydrated: true,
       );
     } catch (e) {
@@ -94,6 +121,13 @@ class PlayerController extends Notifier<EvalPlayerState> {
     _subscriptions.add(
       _engine.playingStream.listen((playing) {
         if (!_disposed) state = state.copyWith(isPlaying: playing);
+      }),
+    );
+
+    _subscriptions.add(
+      _engine.completedStream.listen((completed) {
+        if (_disposed || !completed) return;
+        unawaited(_handlePlaybackCompleted());
       }),
     );
 
@@ -117,9 +151,18 @@ class PlayerController extends Notifier<EvalPlayerState> {
 
     _subscriptions.add(
       _engine.currentIndexStream.listen((idx) {
-        if (!_disposed && idx >= 0 && idx < state.queue.length) {
-          state = state.copyWith(currentIndex: idx);
-        }
+        if (_disposed || idx < 0 || idx >= state.queue.length) return;
+        if (idx == state.currentIndex) return;
+
+        final nextTrack = state.queue[idx];
+        state = state.copyWith(
+          currentIndex: idx,
+          techSpecs: AudioTechSpecs(
+            codec: nextTrack.extension,
+            sampleRateHz: nextTrack.sampleRateHz,
+            bitrateBps: nextTrack.bitrateBps?.toDouble(),
+          ),
+        );
       }),
     );
 
@@ -138,6 +181,24 @@ class PlayerController extends Notifier<EvalPlayerState> {
     );
   }
 
+  Future<void> _handlePlaybackCompleted() async {
+    if (!state.isShuffle || state.loopMode != EvalLoopMode.all) return;
+    if (state.originalQueue.length <= 1) return;
+
+    final freshShuffled = SmartShuffleEngine.generateFreshCycle(
+      tracks: state.originalQueue,
+      avoidFirstId: state.currentTrack?.id,
+      random: _random,
+    );
+
+    state = state.copyWith(
+      queue: freshShuffled,
+      currentIndex: 0,
+      position: Duration.zero,
+    );
+    await _engine.setQueue(freshShuffled, initialIndex: 0);
+  }
+
   void _cancelSubscriptions() {
     for (final sub in _subscriptions) {
       unawaited(sub.cancel());
@@ -146,6 +207,8 @@ class PlayerController extends Notifier<EvalPlayerState> {
   }
 
   /// Loads tracks into active playback queue and persists them into SQLite.
+  /// Honors [state.isShuffle] using [SmartShuffleEngine] so emotional pacing
+  /// stays smooth and artists don't clump together.
   Future<void> loadTracks(
     List<AudioTrack> tracks, {
     int initialIndex = 0,
@@ -160,14 +223,27 @@ class PlayerController extends Notifier<EvalPlayerState> {
         persistToLibrary ? await _repository.getAllTracks() : state.libraryTracks;
     if (_disposed) return;
 
-    final safeIndex = initialIndex.clamp(0, tracks.length - 1);
-    final selected = tracks[safeIndex];
+    final safeOriginalIndex = initialIndex.clamp(0, tracks.length - 1);
+    final selected = tracks[safeOriginalIndex];
+    final originalOrder = List<AudioTrack>.unmodifiable(tracks);
+
+    final activeQueue = state.isShuffle && tracks.length > 1
+        ? SmartShuffleEngine.generate(
+            tracks: originalOrder,
+            anchorTrack: selected,
+            random: _random,
+          )
+        : originalOrder;
+    final activeIndex = state.isShuffle && tracks.length > 1
+        ? 0
+        : safeOriginalIndex;
 
     state = state.copyWith(
       libraryTracks:
-          allLibraryTracks.isEmpty ? List.unmodifiable(tracks) : allLibraryTracks,
-      queue: List.unmodifiable(tracks),
-      currentIndex: safeIndex,
+          allLibraryTracks.isEmpty ? originalOrder : allLibraryTracks,
+      originalQueue: originalOrder,
+      queue: activeQueue,
+      currentIndex: activeIndex,
       position: Duration.zero,
       techSpecs: AudioTechSpecs(
         codec: selected.extension,
@@ -177,7 +253,71 @@ class PlayerController extends Notifier<EvalPlayerState> {
       clearError: true,
     );
 
-    await _engine.setQueue(tracks, initialIndex: safeIndex);
+    await _engine.setQueue(activeQueue, initialIndex: activeIndex);
+  }
+
+  /// Imports dropped audio files and/or folders directly from Windows Explorer.
+  Future<void> importDroppedPaths(List<String> droppedPaths) async {
+    if (droppedPaths.isEmpty || state.isScanning) return;
+
+    state = state.copyWith(isScanning: true, clearError: true);
+    try {
+      final coverDir = await _repository.getCoverCacheDirectory();
+      final collectedTracks = <AudioTrack>[];
+      final looseAudioFiles = <String>[];
+      var totalElapsedMs = 0;
+
+      for (final rawPath in droppedPaths) {
+        final type = FileSystemEntity.typeSync(rawPath);
+        if (type == FileSystemEntityType.directory) {
+          final result = await _scanner.scanDirectoryInIsolate(
+            rawPath,
+            coverCacheDir: coverDir,
+          );
+          totalElapsedMs += result.elapsedMs;
+          if (result.tracks.isNotEmpty) {
+            await _repository.addWatchedFolder(rawPath);
+            collectedTracks.addAll(result.tracks);
+          }
+        } else if (type == FileSystemEntityType.file &&
+            _scanner.isSupportedAudioFile(rawPath)) {
+          looseAudioFiles.add(rawPath);
+        }
+      }
+
+      if (looseAudioFiles.isNotEmpty) {
+        final result = await _scanner.scanFilesInIsolate(
+          looseAudioFiles,
+          coverCacheDir: coverDir,
+        );
+        totalElapsedMs += result.elapsedMs;
+        collectedTracks.addAll(result.tracks);
+      }
+
+      final updatedFolders = await _repository.getWatchedFolders();
+      if (_disposed) return;
+
+      state = state.copyWith(
+        isScanning: false,
+        watchedFolders: updatedFolders,
+        lastScanElapsedMs: totalElapsedMs,
+      );
+
+      if (collectedTracks.isEmpty) {
+        state = state.copyWith(
+          lastError: 'Dropped items contain no supported audio files.',
+        );
+        return;
+      }
+
+      await loadTracks(collectedTracks, initialIndex: 0);
+    } catch (e) {
+      if (_disposed) return;
+      state = state.copyWith(
+        isScanning: false,
+        lastError: 'Drag & drop import failed: $e',
+      );
+    }
   }
 
   Future<void> pickLocalFiles() async {
@@ -315,6 +455,7 @@ class PlayerController extends Notifier<EvalPlayerState> {
     if (_disposed) return;
     state = state.copyWith(
       libraryTracks: const [],
+      originalQueue: const [],
       queue: const [],
       currentIndex: -1,
       searchQuery: '',
@@ -369,6 +510,23 @@ class PlayerController extends Notifier<EvalPlayerState> {
 
   Future<void> next() async {
     if (state.queue.isEmpty) return;
+
+    final isAtEnd = state.currentIndex >= state.queue.length - 1;
+    if (state.isShuffle && isAtEnd && state.originalQueue.length > 1) {
+      final fresh = SmartShuffleEngine.generateFreshCycle(
+        tracks: state.originalQueue,
+        avoidFirstId: state.currentTrack?.id,
+        random: _random,
+      );
+      state = state.copyWith(
+        queue: fresh,
+        currentIndex: 0,
+        position: Duration.zero,
+      );
+      await _engine.setQueue(fresh, initialIndex: 0);
+      return;
+    }
+
     await _engine.next();
   }
 
@@ -400,10 +558,50 @@ class PlayerController extends Notifier<EvalPlayerState> {
     unawaited(_repository.setSetting(_kVolumeSettingKey, clamped.toString()));
   }
 
+  Future<void> adjustVolume(double delta) => setVolume(state.volume + delta);
+
+  /// Toggles Smart Balanced Shuffle cleanly without interrupting audio.
   Future<void> toggleShuffle() async {
-    final nextValue = !state.isShuffle;
-    state = state.copyWith(isShuffle: nextValue);
-    await _engine.setShuffle(nextValue);
+    final nextShuffle = !state.isShuffle;
+    final currentTrack = state.currentTrack;
+    final baseOrder = state.originalQueue.isNotEmpty
+        ? state.originalQueue
+        : state.queue;
+
+    if (currentTrack == null || baseOrder.length <= 1) {
+      state = state.copyWith(isShuffle: nextShuffle);
+      return;
+    }
+
+    if (nextShuffle) {
+      final shuffled = SmartShuffleEngine.generate(
+        tracks: baseOrder,
+        anchorTrack: currentTrack,
+        random: _random,
+      );
+      state = state.copyWith(
+        isShuffle: true,
+        originalQueue: baseOrder,
+        queue: shuffled,
+        currentIndex: 0,
+      );
+      await _engine.replaceQueueKeepingCurrent(shuffled, currentIndex: 0);
+      await _syncEngineLoopMode();
+    } else {
+      final restoredIndex =
+          baseOrder.indexWhere((t) => t.id == currentTrack.id);
+      final safeIndex = restoredIndex >= 0 ? restoredIndex : 0;
+      state = state.copyWith(
+        isShuffle: false,
+        queue: baseOrder,
+        currentIndex: safeIndex,
+      );
+      await _engine.replaceQueueKeepingCurrent(
+        baseOrder,
+        currentIndex: safeIndex,
+      );
+      await _syncEngineLoopMode();
+    }
   }
 
   Future<void> cycleLoopMode() async {
@@ -413,7 +611,49 @@ class PlayerController extends Notifier<EvalPlayerState> {
       EvalLoopMode.one => EvalLoopMode.off,
     };
     state = state.copyWith(loopMode: nextMode);
-    await _engine.setLoopMode(nextMode);
+    await _syncEngineLoopMode();
+  }
+
+  Future<void> cycleCrossfade() async {
+    final nextSeconds = switch (state.crossfadeSeconds) {
+      0 => 2,
+      2 => 4,
+      _ => 0,
+    };
+    state = state.copyWith(crossfadeSeconds: nextSeconds);
+    await _engine.setCrossfadeSeconds(nextSeconds);
+    unawaited(
+      _repository.setSetting(_kCrossfadeSecondsKey, nextSeconds.toString()),
+    );
+  }
+
+  Future<void> cycleReplayGain() async {
+    final nextMode = switch (state.replayGainMode) {
+      EvalReplayGainMode.off => EvalReplayGainMode.track,
+      EvalReplayGainMode.track => EvalReplayGainMode.album,
+      EvalReplayGainMode.album => EvalReplayGainMode.off,
+    };
+    state = state.copyWith(replayGainMode: nextMode);
+    await _engine.setReplayGainMode(nextMode);
+    unawaited(
+      _repository.setSetting(_kReplayGainSettingKey, nextMode.name),
+    );
+  }
+
+  Future<void> toggleExclusiveAudio() async {
+    final nextExclusive = !state.exclusiveAudio;
+    state = state.copyWith(exclusiveAudio: nextExclusive);
+    await _engine.setExclusiveAudio(nextExclusive);
+    unawaited(
+      _repository.setSetting(_kExclusiveAudioKey, nextExclusive.toString()),
+    );
+  }
+
+  Future<void> _syncEngineLoopMode() {
+    if (state.isShuffle && state.loopMode == EvalLoopMode.all) {
+      return _engine.setLoopMode(EvalLoopMode.off);
+    }
+    return _engine.setLoopMode(state.loopMode);
   }
 
   void dismissError() {
