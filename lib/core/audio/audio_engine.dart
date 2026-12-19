@@ -43,6 +43,7 @@ abstract class AudioEngineService {
   Future<void> previous();
   Future<void> jumpToIndex(int index);
   Future<void> setVolume(double volume);
+  Future<void> setPlaybackRate(double rate);
   Future<void> setLoopMode(EvalLoopMode mode);
 
   /// Configures ReplayGain loudness normalization (`off`, `track`, `album`).

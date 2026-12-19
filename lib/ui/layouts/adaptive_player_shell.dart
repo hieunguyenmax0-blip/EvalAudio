@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:desktop_drop/desktop_drop.dart';
+import 'package:eval_audio/core/splitter/ffmpeg_splitter_service.dart';
 import 'package:eval_audio/features/lyrics/lyrics_card.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/widgets/audio_specs_card.dart';
@@ -8,19 +9,23 @@ import 'package:eval_audio/features/player/widgets/dot_matrix_clock_card.dart';
 import 'package:eval_audio/features/player/widgets/now_playing_card.dart';
 import 'package:eval_audio/features/player/widgets/queue_library_card.dart';
 import 'package:eval_audio/features/player/widgets/transport_card.dart';
+import 'package:eval_audio/features/splitter/split_studio_card.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/dot_matrix_display.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
 enum EvalPanelTab {
   library,
   lyrics,
+  splitStudio,
 }
 
 /// Adaptive root shell ("One Core, Adaptive Skins") with Dot-Grid Hardware
-/// backdrop, Windows Drag & Drop, Media Keys, and Synced Lyrics.
+/// backdrop, Smart Drag & Drop (Audio -> Library, Video -> Split Studio),
+/// Media Keys, Synced Lyrics, and 3-Tier FFmpeg Split Studio.
 class AdaptivePlayerShell extends ConsumerStatefulWidget {
   const AdaptivePlayerShell({super.key});
 
@@ -34,6 +39,7 @@ class AdaptivePlayerShell extends ConsumerStatefulWidget {
 class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
   bool _isDraggingOver = false;
   EvalPanelTab _activeTab = EvalPanelTab.library;
+  String? _pendingSplitFilePath;
 
   KeyEventResult _handleGlobalKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
@@ -97,11 +103,43 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
   }
 
   Widget _buildActiveRightPanel({required bool isDesktop}) {
-    final height = isDesktop ? 420.0 : 320.0;
+    final height = isDesktop ? 510.0 : 360.0;
     return switch (_activeTab) {
       EvalPanelTab.library => QueueLibraryCard(maxListHeight: height),
       EvalPanelTab.lyrics => LyricsCard(maxHeight: height),
+      EvalPanelTab.splitStudio => SplitStudioCard(
+          maxHeight: height,
+          initialFilePath: _pendingSplitFilePath,
+          onSplitImported: () {
+            if (mounted) {
+              setState(() => _activeTab = EvalPanelTab.library);
+            }
+          },
+        ),
     };
+  }
+
+  void _handleDroppedFiles(List<String> paths) {
+    if (paths.isEmpty) return;
+
+    // Smart routing: if the user drops a raw video (.mp4/.mkv/.webm/.mov),
+    // route directly into Split Studio for 3-tier lossless album splitting!
+    final droppedVideo = paths.where((fp) {
+      final ext = p.extension(fp).replaceFirst('.', '').toLowerCase();
+      return kVideoSplitExtensions.contains(ext);
+    }).firstOrNull;
+
+    if (droppedVideo != null) {
+      setState(() {
+        _pendingSplitFilePath = droppedVideo;
+        _activeTab = EvalPanelTab.splitStudio;
+      });
+      return;
+    }
+
+    setState(() => _activeTab = EvalPanelTab.library);
+    final controller = ref.read(playerControllerProvider.notifier);
+    unawaited(controller.importDroppedPaths(paths));
   }
 
   @override
@@ -121,10 +159,7 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
               .map((item) => item.path)
               .where((path) => path.isNotEmpty)
               .toList(growable: false);
-          if (paths.isNotEmpty) {
-            setState(() => _activeTab = EvalPanelTab.library);
-            unawaited(controller.importDroppedPaths(paths));
-          }
+          _handleDroppedFiles(paths);
         },
         child: Scaffold(
           backgroundColor: EvalColors.background,
@@ -220,6 +255,13 @@ class _PanelTabBar extends StatelessWidget {
             selected: activeTab == EvalPanelTab.lyrics,
             onTap: () => onTabSelected(EvalPanelTab.lyrics),
           ),
+          _TabSegment(
+            icon: Icons.content_cut_rounded,
+            label: 'SPLIT',
+            selected: activeTab == EvalPanelTab.splitStudio,
+            goldAccent: true,
+            onTap: () => onTabSelected(EvalPanelTab.splitStudio),
+          ),
         ],
       ),
     );
@@ -232,16 +274,18 @@ class _TabSegment extends StatelessWidget {
     required this.label,
     required this.selected,
     required this.onTap,
+    this.goldAccent = false,
   });
 
   final IconData icon;
   final String label;
   final bool selected;
   final VoidCallback onTap;
+  final bool goldAccent;
 
   @override
   Widget build(BuildContext context) {
-    const activeColor = EvalColors.accent;
+    final activeColor = goldAccent ? EvalColors.hiResGold : EvalColors.accent;
     return Expanded(
       child: InkWell(
         onTap: onTap,
@@ -313,7 +357,7 @@ class _DropOverlay extends StatelessWidget {
                   ),
                   const SizedBox(height: 14),
                   Text(
-                    'DROP AUDIO FILES OR FOLDERS',
+                    'DROP AUDIO OR VIDEO FILES',
                     style: EvalTheme.monoStyle(
                       fontSize: 16,
                       fontWeight: FontWeight.w700,
@@ -323,7 +367,7 @@ class _DropOverlay extends StatelessWidget {
                   ),
                   const SizedBox(height: 6),
                   const Text(
-                    'Scans FLAC, WAV, ALAC, MP3 & auto-cleans filenames in Isolate',
+                    'Audio/Folders → Library  •  Video (.mp4/.mkv/.webm) → Split Studio',
                     style: TextStyle(color: EvalColors.textSecondary),
                   ),
                 ],
@@ -376,7 +420,7 @@ class _TopStatusBar extends StatelessWidget {
             ),
             const SizedBox(width: 10),
             Text(
-              'v0.4',
+              'v0.5',
               style: EvalTheme.monoStyle(
                 fontSize: 11,
                 color: EvalColors.textMuted,
@@ -384,22 +428,24 @@ class _TopStatusBar extends StatelessWidget {
             ),
           ],
         ),
-        Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-          decoration: BoxDecoration(
-            color: EvalColors.surface,
-            borderRadius: BorderRadius.circular(999),
-            border: Border.all(color: EvalColors.border),
-          ),
-          child: Text(
-            isDesktop ? 'WINDOWS // BENTO GRID' : 'MOBILE // ADAPTIVE',
-            style: EvalTheme.monoStyle(
-              fontSize: 10,
-              color: EvalColors.textSecondary,
-              letterSpacing: 1.3,
+        CompactDotMatrixClock(showDate: isDesktop),
+        if (isDesktop)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            decoration: BoxDecoration(
+              color: EvalColors.surface,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: EvalColors.border),
+            ),
+            child: Text(
+              'WINDOWS // BENTO GRID',
+              style: EvalTheme.monoStyle(
+                fontSize: 10,
+                color: EvalColors.textSecondary,
+                letterSpacing: 1.3,
+              ),
             ),
           ),
-        ),
       ],
     );
   }
@@ -475,8 +521,6 @@ class _DesktopBentoLayout extends StatelessWidget {
                 NowPlayingCard(compact: false),
                 SizedBox(height: 16),
                 TransportCard(),
-                SizedBox(height: 16),
-                DotMatrixClockCard(),
               ],
             ),
           ),
@@ -488,11 +532,11 @@ class _DesktopBentoLayout extends StatelessWidget {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const AudioSpecsCard(),
-                const SizedBox(height: 14),
                 tabSwitcher,
-                const SizedBox(height: 14),
+                const SizedBox(height: 12),
                 activePanel,
+                const SizedBox(height: 12),
+                const AudioSpecsCard(),
               ],
             ),
           ),
@@ -521,13 +565,11 @@ class _MobileBentoLayout extends StatelessWidget {
           const SizedBox(height: 14),
           const TransportCard(),
           const SizedBox(height: 14),
-          const DotMatrixClockCard(),
-          const SizedBox(height: 14),
-          const AudioSpecsCard(),
-          const SizedBox(height: 14),
           tabSwitcher,
-          const SizedBox(height: 14),
+          const SizedBox(height: 12),
           activePanel,
+          const SizedBox(height: 12),
+          const AudioSpecsCard(),
         ],
       ),
     );

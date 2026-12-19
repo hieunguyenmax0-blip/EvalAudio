@@ -11,6 +11,7 @@ import 'package:eval_audio/core/library/local_scanner.dart';
 import 'package:eval_audio/core/lyrics/lyrics_service.dart';
 import 'package:eval_audio/core/metadata/metadata_extractor.dart';
 import 'package:eval_audio/core/metadata/metadata_lookup_service.dart';
+import 'package:eval_audio/core/splitter/ffmpeg_splitter_service.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -50,6 +51,10 @@ final lyricsServiceProvider = Provider<LyricsService>((ref) {
   return service;
 });
 
+final ffmpegSplitterProvider = Provider<FfmpegSplitterService>((ref) {
+  return FfmpegSplitterService();
+});
+
 /// Injectable PRNG so Smart Shuffle tests can run deterministically.
 final shuffleRandomProvider = Provider<Random>((ref) => Random());
 
@@ -59,6 +64,7 @@ final playerControllerProvider =
 /// Mediates between [AudioEngineService], [LibraryRepository], and Bento UI.
 class PlayerController extends Notifier<EvalPlayerState> {
   static const _kVolumeSettingKey = 'player_volume';
+  static const _kPlaybackRateKey = 'playback_rate';
   static const _kReplayGainSettingKey = 'replaygain_mode';
   static const _kExclusiveAudioKey = 'wasapi_exclusive';
   static const _kCrossfadeSecondsKey = 'crossfade_seconds';
@@ -91,12 +97,15 @@ class PlayerController extends Notifier<EvalPlayerState> {
       final savedTracks = await _repository.getAllTracks();
       final savedFolders = await _repository.getWatchedFolders();
       final savedVolumeRaw = await _repository.getSetting(_kVolumeSettingKey);
+      final savedRateRaw = await _repository.getSetting(_kPlaybackRateKey);
       final savedRgRaw = await _repository.getSetting(_kReplayGainSettingKey);
       final savedExclRaw = await _repository.getSetting(_kExclusiveAudioKey);
       final savedFadeRaw = await _repository.getSetting(_kCrossfadeSecondsKey);
 
       final savedVolume =
           double.tryParse(savedVolumeRaw ?? '')?.clamp(0.0, 1.0) ?? 0.85;
+      final savedRate =
+          double.tryParse(savedRateRaw ?? '')?.clamp(0.5, 3.0) ?? 1.0;
       final savedRg = EvalReplayGainMode.values.firstWhere(
         (m) => m.name == savedRgRaw,
         orElse: () => EvalReplayGainMode.track,
@@ -107,6 +116,7 @@ class PlayerController extends Notifier<EvalPlayerState> {
       if (_disposed) return;
 
       await _engine.setVolume(savedVolume);
+      await _engine.setPlaybackRate(savedRate);
       await _engine.setReplayGainMode(savedRg);
       await _engine.setExclusiveAudio(savedExcl);
       await _engine.setCrossfadeSeconds(savedFade);
@@ -118,6 +128,7 @@ class PlayerController extends Notifier<EvalPlayerState> {
         queue: savedTracks,
         watchedFolders: savedFolders,
         volume: savedVolume,
+        playbackRate: savedRate,
         replayGainMode: savedRg,
         exclusiveAudio: savedExcl,
         crossfadeSeconds: savedFade,
@@ -575,6 +586,14 @@ class PlayerController extends Notifier<EvalPlayerState> {
 
   Future<void> adjustVolume(double delta) => setVolume(state.volume + delta);
 
+  /// Sets playback speed smoothly from `0.5x` to `3.0x` (with pitch correction).
+  Future<void> setPlaybackRate(double rate) async {
+    final clamped = ((rate.clamp(0.5, 3.0)) * 20).round() / 20.0;
+    state = state.copyWith(playbackRate: clamped);
+    await _engine.setPlaybackRate(clamped);
+    unawaited(_repository.setSetting(_kPlaybackRateKey, clamped.toString()));
+  }
+
   /// Toggles Smart Balanced Shuffle cleanly without interrupting audio.
   Future<void> toggleShuffle() async {
     final nextShuffle = !state.isShuffle;
@@ -701,5 +720,44 @@ class PlayerController extends Notifier<EvalPlayerState> {
       clearError: true,
     );
     return wroteFile;
+  }
+
+  /// Scans newly split album files in a background Isolate, attaches extracted
+  /// 1:1 album cover art when present, saves to SQLite, and starts playback.
+  Future<void> importSplitAlbum(
+    List<String> outputFilePaths, {
+    String? albumCoverPath,
+  }) async {
+    if (outputFilePaths.isEmpty) return;
+
+    state = state.copyWith(isScanning: true, clearError: true);
+    try {
+      final coverDir = await _repository.getCoverCacheDirectory();
+      final result = await _scanner.scanFilesInIsolate(
+        outputFilePaths,
+        coverCacheDir: coverDir,
+      );
+      if (_disposed) return;
+
+      final tracks = result.tracks.map((t) {
+        if (!t.hasCoverArt && albumCoverPath != null) {
+          return t.copyWith(coverArtPath: albumCoverPath);
+        }
+        return t;
+      }).toList(growable: false);
+
+      state = state.copyWith(
+        isScanning: false,
+        lastScanElapsedMs: result.elapsedMs,
+      );
+
+      await loadTracks(tracks, initialIndex: 0, persistToLibrary: true);
+    } catch (e) {
+      if (_disposed) return;
+      state = state.copyWith(
+        isScanning: false,
+        lastError: 'Failed to import split album: $e',
+      );
+    }
   }
 }

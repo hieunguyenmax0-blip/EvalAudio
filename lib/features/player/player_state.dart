@@ -18,6 +18,7 @@ class EvalPlayerState {
     this.position = Duration.zero,
     this.duration = Duration.zero,
     this.volume = 0.85,
+    this.playbackRate = 1.0,
     this.loopMode = EvalLoopMode.off,
     this.isShuffle = false,
     this.replayGainMode = EvalReplayGainMode.track,
@@ -41,6 +42,7 @@ class EvalPlayerState {
   final Duration position;
   final Duration duration;
   final double volume;
+  final double playbackRate;
   final EvalLoopMode loopMode;
   final bool isShuffle;
   final EvalReplayGainMode replayGainMode;
@@ -92,6 +94,7 @@ class EvalPlayerState {
     Duration? position,
     Duration? duration,
     double? volume,
+    double? playbackRate,
     EvalLoopMode? loopMode,
     bool? isShuffle,
     EvalReplayGainMode? replayGainMode,
@@ -116,6 +119,7 @@ class EvalPlayerState {
       position: position ?? this.position,
       duration: duration ?? this.duration,
       volume: volume ?? this.volume,
+      playbackRate: playbackRate ?? this.playbackRate,
       loopMode: loopMode ?? this.loopMode,
       isShuffle: isShuffle ?? this.isShuffle,
       replayGainMode: replayGainMode ?? this.replayGainMode,

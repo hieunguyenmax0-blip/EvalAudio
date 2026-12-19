@@ -29,15 +29,18 @@ class MediaKitAudioEngine implements AudioEngineService {
   bool _isMutatingQueue = false;
 
   double _targetVolume = 0.85;
+  double _playbackRate = 1.0;
   double _lastAppliedGain = 1.0;
   int _crossfadeSeconds = 0;
   int _lastTrackIndex = -1;
+  bool _isUnloadedByStop = false;
   bool _applyFadeInOnCurrentTrack = false;
   Duration _currentDuration = Duration.zero;
 
   Future<void> _configureAudiophileDefaults() async {
     await _setMpvProperty('gapless-audio', 'yes');
     await _setMpvProperty('replaygain-clip', 'no');
+    await _setMpvProperty('audio-pitch-correction', 'yes');
   }
 
   Future<void> _setMpvProperty(String key, String value) async {
@@ -188,6 +191,7 @@ class MediaKitAudioEngine implements AudioEngineService {
     final safeIndex = initialIndex.clamp(0, tracks.length - 1);
     final mediaItems = tracks.map((t) => Media(t.path)).toList(growable: false);
     _lastTrackIndex = safeIndex;
+    _isUnloadedByStop = false;
     _applyFadeInOnCurrentTrack = false;
     _lastAppliedGain = 1.0;
 
@@ -199,6 +203,7 @@ class MediaKitAudioEngine implements AudioEngineService {
     _specsController.add(_latestSpecs);
 
     await _player.setVolume(_targetVolume * 100.0);
+    await _player.setRate(_playbackRate);
     await _player.open(
       Playlist(mediaItems, index: safeIndex),
       play: true,
@@ -260,38 +265,87 @@ class MediaKitAudioEngine implements AudioEngineService {
     }
   }
 
+  Future<bool> _reloadIfStopped() async {
+    if (!_isUnloadedByStop && _player.state.playlist.medias.isNotEmpty) {
+      return false;
+    }
+    if (_currentQueue.isEmpty) return false;
+
+    final safeIndex = _lastTrackIndex.clamp(0, _currentQueue.length - 1);
+    await setQueue(_currentQueue, initialIndex: safeIndex);
+    return true;
+  }
+
   @override
-  Future<void> play() => _player.play();
+  Future<void> play() async {
+    if (await _reloadIfStopped()) return;
+    await _player.setVolume((_targetVolume * _lastAppliedGain) * 100.0);
+    await _player.setRate(_playbackRate);
+    await _player.play();
+  }
 
   @override
   Future<void> pause() => _player.pause();
 
   @override
-  Future<void> playOrPause() => _player.playOrPause();
+  Future<void> playOrPause() async {
+    if (await _reloadIfStopped()) return;
+    await _player.playOrPause();
+  }
 
   @override
-  Future<void> stop() => _player.stop();
+  Future<void> stop() async {
+    _isUnloadedByStop = true;
+    _applyFadeInOnCurrentTrack = false;
+    _lastAppliedGain = 1.0;
+    await _player.stop();
+  }
 
   @override
   Future<void> seek(Duration position) async {
     _applyFadeInOnCurrentTrack = false;
+    if (await _reloadIfStopped()) {
+      await _player.seek(position);
+      return;
+    }
     await _player.seek(position);
   }
 
   @override
-  Future<void> next() => _player.next();
+  Future<void> next() async {
+    if (await _reloadIfStopped()) return;
+    await _player.next();
+  }
 
   @override
-  Future<void> previous() => _player.previous();
+  Future<void> previous() async {
+    if (await _reloadIfStopped()) return;
+    await _player.previous();
+  }
 
   @override
-  Future<void> jumpToIndex(int index) => _player.jump(index);
+  Future<void> jumpToIndex(int index) async {
+    _lastTrackIndex = index;
+    if (_isUnloadedByStop || _player.state.playlist.medias.isEmpty) {
+      if (_currentQueue.isNotEmpty) {
+        await setQueue(_currentQueue, initialIndex: index);
+      }
+      return;
+    }
+    await _player.jump(index);
+  }
 
   @override
   Future<void> setVolume(double volume) async {
     _targetVolume = volume.clamp(0.0, 1.0);
     _volumeController.add(_targetVolume);
     await _player.setVolume((_targetVolume * _lastAppliedGain) * 100.0);
+  }
+
+  @override
+  Future<void> setPlaybackRate(double rate) async {
+    _playbackRate = rate.clamp(0.5, 3.0);
+    await _player.setRate(_playbackRate);
   }
 
   @override

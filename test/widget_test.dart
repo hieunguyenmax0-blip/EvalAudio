@@ -11,11 +11,14 @@ import 'package:eval_audio/core/lyrics/instrumental_detector.dart';
 import 'package:eval_audio/core/lyrics/lrc_parser.dart';
 import 'package:eval_audio/core/lyrics/netease_lyrics_provider.dart';
 import 'package:eval_audio/core/metadata/filename_cleaner.dart';
+import 'package:eval_audio/core/splitter/ffmpeg_splitter_service.dart';
+import 'package:eval_audio/core/splitter/timestamp_parser.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/main.dart';
 import 'package:eval_audio/ui/widgets/dot_matrix_display.dart';
 import 'package:eval_audio/ui/widgets/dot_matrix_waveform.dart';
+import 'package:eval_audio/ui/widgets/nothing_hardware_slider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -35,6 +38,7 @@ class FakeAudioEngine implements AudioEngineService {
   int currentIndex = 0;
   bool isPlaying = false;
   double volume = 0.85;
+  double playbackRate = 1.0;
   EvalLoopMode loopMode = EvalLoopMode.off;
   EvalReplayGainMode replayGainMode = EvalReplayGainMode.off;
   bool exclusiveAudio = false;
@@ -141,6 +145,11 @@ class FakeAudioEngine implements AudioEngineService {
   Future<void> setVolume(double v) async {
     volume = v;
     _volumeController.add(v);
+  }
+
+  @override
+  Future<void> setPlaybackRate(double rate) async {
+    playbackRate = rate;
   }
 
   @override
@@ -363,8 +372,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('EVALAUDIO'), findsOneWidget);
-    expect(find.text('MOBILE // ADAPTIVE'), findsOneWidget);
     expect(find.text('Lossless Demo'), findsOneWidget);
+    expect(find.text('1.0X'), findsOneWidget);
   });
 
   test('Shuffle keeps active track uninterrupted and reshuffles cleanly',
@@ -747,4 +756,243 @@ void main() {
     final instPayload = NetEaseLyricsProvider.parseLyricResponse(instJson);
     expect(instPayload.isInstrumental, isTrue);
   });
+
+  test('Split Studio Tier 1 (ffprobe), Tier 2 (Timestamps/.cue), Tier 3 (Silence)',
+      () {
+    // Tier 1: ffprobe JSON chapters + codec mapping.
+    const ffprobeJson = '''
+    {
+      "format": {
+        "duration": "620.0",
+        "tags": {"title": "Live Piano Session", "artist": "Ryuichi Sakamoto"}
+      },
+      "streams": [
+        {"codec_type": "video", "codec_name": "h264"},
+        {"codec_type": "audio", "codec_name": "opus"}
+      ],
+      "chapters": [
+        {"start_time": "0.0", "end_time": "210.5", "tags": {"title": "01. Energy Flow (Live)"}},
+        {"start_time": "210.5", "end_time": "620.0", "tags": {"title": "02. Aqua"}}
+      ]
+    }
+    ''';
+    final probe =
+        FfmpegSplitterService.parseFfprobeJson(r'C:\Videos\live.mkv', ffprobeJson);
+    expect(probe.hasVideo, isTrue);
+    expect(probe.audioCodec, 'opus');
+    expect(probe.chapters.length, 2);
+    expect(probe.chapters.first.title, 'Energy Flow');
+    expect(
+      FfmpegSplitterService.resolveLosslessContainerExtension('opus').extension,
+      'opus',
+    );
+    expect(
+      FfmpegSplitterService.resolveLosslessContainerExtension('aac').extension,
+      'm4a',
+    );
+
+    // Tier 2A: Free-form description timestamps.
+    const desc = '''
+    00:00 Accusefive - 愛人錯過
+    04:52 Accusefive - 披星戴月的想你
+    1:01:10 Outro
+    ''';
+    final parsedDesc = TimestampParser.parseAuto(
+      desc,
+      totalDuration: const Duration(hours: 1, minutes: 5),
+    );
+    expect(parsedDesc.length, 3);
+    expect(parsedDesc[0].artist, 'Accusefive');
+    expect(parsedDesc[0].title, '愛人錯過');
+    expect(parsedDesc[0].end, const Duration(minutes: 4, seconds: 52));
+    expect(parsedDesc[2].start, const Duration(hours: 1, minutes: 1, seconds: 10));
+
+    // Tier 2B: Standard .cue sheet.
+    const cue = '''
+    PERFORMER "Chopin"
+    TITLE "Etudes"
+      TRACK 01 AUDIO
+        TITLE "Op. 10 No. 3"
+        INDEX 01 00:00:00
+      TRACK 02 AUDIO
+        TITLE "Op. 10 No. 12"
+        INDEX 01 04:15:37
+    ''';
+    final parsedCue = TimestampParser.parseAuto(
+      cue,
+      totalDuration: const Duration(minutes: 7),
+    );
+    expect(parsedCue.length, 2);
+    expect(parsedCue.first.artist, 'Chopin');
+    expect(parsedCue.last.start.inSeconds, 255);
+
+    // Duplicate chapter filename collision protection.
+    final used = <String>{};
+    final f1 = TimestampParser.buildUniqueFileName(
+      trackNumber: 1,
+      title: 'Interlude: Live?',
+      extension: 'm4a',
+      usedLowerNames: used,
+    );
+    final f2 = TimestampParser.buildUniqueFileName(
+      trackNumber: 1,
+      title: 'Interlude: Live?',
+      extension: 'm4a',
+      usedLowerNames: used,
+    );
+    expect(f1, '01 - Interlude Live.m4a');
+    expect(f2, '01 - Interlude Live (2).m4a');
+
+    // Tier 3: FFmpeg silencedetect stderr parsing.
+    const silenceStderr = '''
+    [silencedetect @ 0x1] silence_start: 180.0
+    [silencedetect @ 0x1] silence_end: 182.4 | silence_duration: 2.4
+    [silencedetect @ 0x1] silence_start: 365.0
+    [silencedetect @ 0x1] silence_end: 367.0 | silence_duration: 2.0
+    ''';
+    final silenceTracks = FfmpegSplitterService.parseSilenceDetectStderr(
+      silenceStderr,
+      totalDuration: const Duration(seconds: 540),
+    );
+    expect(silenceTracks.length, 3);
+    expect(silenceTracks[0].end.inSeconds, 181);
+    expect(silenceTracks[1].start.inSeconds, 181);
+    expect(silenceTracks[2].end.inSeconds, 540);
+  });
+
+  testWidgets('Split Studio tab renders cleanly on Desktop Bento',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+          ffmpegSplitterProvider.overrideWithValue(_FakeFfmpegSplitter()),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('SPLIT'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('SPLIT STUDIO • 3-TIER LOSSLESS'), findsOneWidget);
+    expect(find.text('FFMPEG READY'), findsOneWidget);
+    expect(find.text('3-TIER LOSSLESS ALBUM SPLITTER'), findsOneWidget);
+  });
+
+  test('Playback speed clamps 0.5x-3.0x, persists, and Stop->Play resumes',
+      () async {
+    final fakeEngine = FakeAudioEngine();
+    final repo = SqliteLibraryRepository.inMemory();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final controller = container.read(playerControllerProvider.notifier);
+    final track = AudioTrack.fromFilePath(r'C:\Music\Test - Speed Demo.flac');
+    await controller.loadTracks([track]);
+
+    await controller.setPlaybackRate(1.75);
+    expect(container.read(playerControllerProvider).playbackRate, 1.75);
+    expect(fakeEngine.playbackRate, 1.75);
+    expect(await repo.getSetting('playback_rate'), '1.75');
+
+    // Out-of-bounds speeds clamp cleanly to [0.5, 3.0].
+    await controller.setPlaybackRate(5.0);
+    expect(container.read(playerControllerProvider).playbackRate, 3.0);
+    await controller.setPlaybackRate(0.1);
+    expect(container.read(playerControllerProvider).playbackRate, 0.5);
+
+    // Stop then Play resumes cleanly.
+    await controller.stop();
+    expect(container.read(playerControllerProvider).isPlaying, isFalse);
+    await controller.playOrPause();
+    await Future<void>.delayed(Duration.zero);
+    expect(container.read(playerControllerProvider).isPlaying, isTrue);
+  });
+
+  testWidgets(
+      'Nothing OS Volume & Speed pod expands smoothly, applies presets, and mutes',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Initially in Volume Mode: 1 unified NothingDotSlider, speed numbers hidden.
+    expect(find.byType(NothingDotSlider), findsOneWidget);
+    expect(find.text('1.5X'), findsNothing);
+    expect(find.text('1.0X'), findsOneWidget);
+
+    // Tap the integrated Speed pill (1.0X) on the bar -> morphs smoothly into Speed Mode.
+    await tester.tap(find.text('1.0X'));
+    await tester.pumpAndSettle();
+
+    // Still 1 unified NothingDotSlider (now Speed), plus speed number chips visible!
+    expect(find.byType(NothingDotSlider), findsOneWidget);
+    expect(find.text('0.5X'), findsOneWidget);
+    expect(find.text('1.5X'), findsOneWidget);
+    expect(find.text('3.0X'), findsOneWidget);
+
+    // Tap 1.5X speed number chip and verify engine speed updates.
+    await tester.tap(find.text('1.5X'));
+    await tester.pumpAndSettle();
+    expect(fakeEngine.playbackRate, 1.5);
+
+    // Tap the integrated Volume pill (85%) to morph back to Volume Mode.
+    await tester.tap(find.text('85%'));
+    await tester.pumpAndSettle();
+    expect(find.text('3.0X'), findsNothing);
+    expect(find.text('1.5X'), findsOneWidget);
+
+    // Tap speaker icon to mute, then tap again to restore volume.
+    await tester.tap(find.byIcon(Icons.volume_up_rounded));
+    await tester.pumpAndSettle();
+    expect(fakeEngine.volume, 0.0);
+    expect(find.byIcon(Icons.volume_off_rounded), findsOneWidget);
+
+    await tester.tap(find.byIcon(Icons.volume_off_rounded));
+    await tester.pumpAndSettle();
+    expect(fakeEngine.volume, closeTo(0.85, 0.01));
+  });
+}
+
+class _FakeFfmpegSplitter extends FfmpegSplitterService {
+  @override
+  Future<FfmpegStatus> checkAvailability() async {
+    return const FfmpegStatus(
+      available: true,
+      ffmpegPath: 'ffmpeg',
+      ffprobePath: 'ffprobe',
+      versionLine: 'ffmpeg version 7.1',
+    );
+  }
 }

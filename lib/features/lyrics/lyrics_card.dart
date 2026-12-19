@@ -6,15 +6,18 @@ import 'package:eval_audio/core/lyrics/lyrics_service.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 /// Zero-API-Key Multi-Provider Synced Lyrics Bento Card:
-/// - Instrumental Guard (clean pure-audio view for non-vocal tracks)
-/// - Multi-source free lookup: Local `.lrc` + LRCLIB + NetEase + Lyrics.ovh
-/// - Manual Search Picker across LRCLIB & NetEase
-/// - Per-track timing offset (`-0.5s` / `+0.5s`) persisted in SQLite
-/// - Optional Gemini AI Audio-to-Lyrics & Translation tucked neatly in menu
+/// - Pixel-accurate auto-scroll via `Scrollable.ensureVisible` (never drifts
+///   even with multi-line wrapped Vietnamese/CJK lyrics).
+/// - User-scroll lock: mouse-wheel or touch scrolling immediately pauses
+///   auto-scroll and shows a floating `SYNC` pill so reading ahead never fights
+///   the user.
+/// - Instrumental Guard, Manual Search (LRCLIB + NetEase), and `±0.5s` Offset.
 class LyricsCard extends ConsumerStatefulWidget {
   const LyricsCard({super.key, this.maxHeight = 420});
 
@@ -34,17 +37,71 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
   bool _showManualSearch = false;
   bool _isSearchingManual = false;
   bool _showTranslation = true;
+  bool _isUserScrolling = false;
   String? _statusMessage;
 
   ParsedLyrics? _lyrics;
+  List<GlobalKey> _lineKeys = const [];
   List<LyricsSearchCandidate> _manualResults = const [];
   int _lastActiveIndex = -1;
+  Timer? _resumeAutoScrollTimer;
 
   @override
   void dispose() {
+    _resumeAutoScrollTimer?.cancel();
     _scrollController.dispose();
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  void _setLyricsState(ParsedLyrics? nextLyrics) {
+    _lyrics = nextLyrics;
+    _lineKeys = nextLyrics == null
+        ? const []
+        : List<GlobalKey>.generate(nextLyrics.lines.length, (_) => GlobalKey());
+    _lastActiveIndex = -1;
+    _isUserScrolling = false;
+    _resumeAutoScrollTimer?.cancel();
+  }
+
+  void _onUserInteractedWithScroll() {
+    if (!mounted) return;
+    if (!_isUserScrolling) {
+      setState(() => _isUserScrolling = true);
+    }
+    // Keep auto-scroll paused while user reads; gently unlock after 8 seconds
+    // of inactivity (or immediately when user clicks the floating SYNC button).
+    _resumeAutoScrollTimer?.cancel();
+    _resumeAutoScrollTimer = Timer(const Duration(seconds: 8), () {
+      if (mounted && _isUserScrolling) {
+        setState(() => _isUserScrolling = false);
+        _scrollToLine(_lastActiveIndex, force: true);
+      }
+    });
+  }
+
+  void _snapBackToActiveLine() {
+    _resumeAutoScrollTimer?.cancel();
+    setState(() => _isUserScrolling = false);
+    _scrollToLine(_lastActiveIndex, force: true);
+  }
+
+  void _scrollToLine(int index, {bool force = false}) {
+    if (!force && (_isUserScrolling || index == _lastActiveIndex)) return;
+    _lastActiveIndex = index;
+    if (index < 0 || index >= _lineKeys.length) return;
+
+    final ctx = _lineKeys[index].currentContext;
+    if (ctx == null) return;
+
+    unawaited(
+      Scrollable.ensureVisible(
+        ctx,
+        alignment: 0.36,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOutCubic,
+      ),
+    );
   }
 
   Future<void> _loadLyrics(AudioTrack track, {bool forceRefresh = false}) async {
@@ -52,13 +109,12 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
       _loadedTrackId = track.id;
       _isLoading = true;
       _statusMessage = null;
-      _lastActiveIndex = -1;
       _showManualSearch = false;
       _manualResults = const [];
       _searchCtrl.text = track.artist.toLowerCase() == 'unknown artist'
           ? track.title
           : '${track.artist} ${track.title}';
-      if (forceRefresh) _lyrics = null;
+      if (forceRefresh) _setLyricsState(null);
     });
 
     final service = ref.read(lyricsServiceProvider);
@@ -69,7 +125,7 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
     if (!mounted || _loadedTrackId != track.id) return;
 
     setState(() {
-      _lyrics = result;
+      _setLyricsState(result);
       _isLoading = false;
     });
   }
@@ -108,11 +164,10 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
     setState(() {
       _isLoading = false;
       if (applied != null) {
-        _lyrics = applied;
+        _setLyricsState(applied);
         _showManualSearch = false;
         _manualResults = const [];
         _statusMessage = null;
-        _lastActiveIndex = -1;
       } else {
         _statusMessage = 'Selected item has no readable lyrics — try another.';
       }
@@ -132,7 +187,7 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
     );
     if (!mounted) return;
     setState(() {
-      _lyrics = updated;
+      _setLyricsState(updated);
       _isLoading = false;
     });
   }
@@ -255,11 +310,10 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
       if (res.error != null) {
         _statusMessage = res.error;
       } else {
-        _lyrics = res.lyrics;
+        _setLyricsState(res.lyrics);
         _statusMessage = res.lyrics?.isInstrumental == true
             ? 'AI detected this track is purely Instrumental.'
             : null;
-        _lastActiveIndex = -1;
       }
     });
   }
@@ -290,30 +344,11 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
       if (res.error != null) {
         _statusMessage = res.error;
       } else {
-        _lyrics = res.lyrics;
+        _setLyricsState(res.lyrics);
         _showTranslation = true;
         _statusMessage = null;
       }
     });
-  }
-
-  void _autoScrollToLine(int activeIndex) {
-    if (activeIndex == _lastActiveIndex || activeIndex < 0) return;
-    _lastActiveIndex = activeIndex;
-    if (!_scrollController.hasClients) return;
-
-    final rowHeight = (_lyrics?.hasTranslation == true && _showTranslation)
-        ? 58.0
-        : 40.0;
-    final targetOffset = (activeIndex * rowHeight - 105.0)
-        .clamp(0.0, _scrollController.position.maxScrollExtent);
-    unawaited(
-      _scrollController.animateTo(
-        targetOffset,
-        duration: const Duration(milliseconds: 280),
-        curve: Curves.easeOutCubic,
-      ),
-    );
   }
 
   @override
@@ -330,16 +365,19 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
       });
     } else if (track == null && _loadedTrackId != null) {
       _loadedTrackId = null;
-      _lyrics = null;
+      _setLyricsState(null);
     }
 
     final lyrics = _lyrics;
     final isInstrumental = lyrics?.isInstrumental ?? false;
     final activeIndex = lyrics?.activeLineIndexAt(state.position) ?? -1;
-    if (activeIndex >= 0 && !_showManualSearch) {
+
+    if (activeIndex >= 0 && !_showManualSearch && !_isUserScrolling) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _autoScrollToLine(activeIndex);
+        if (mounted) _scrollToLine(activeIndex);
       });
+    } else if (activeIndex >= 0) {
+      _lastActiveIndex = activeIndex;
     }
 
     return BentoCard(
@@ -503,117 +541,225 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
                                         subtitle:
                                             'Tap SEARCH to pick from LRCLIB & NetEase manually, or tap INST if this track has no vocals.',
                                       )
-                                    : ListView.builder(
-                                        controller: _scrollController,
-                                        itemCount: lyrics.lines.length,
-                                        itemBuilder: (context, index) {
-                                          final line = lyrics.lines[index];
-                                          final isCurrent = index == activeIndex;
-                                          final translated = _showTranslation
-                                              ? lyrics.translationForIndex(index)
-                                              : null;
-
-                                          return InkWell(
-                                            onTap: lyrics.isSynced
-                                                ? () => controller.seek(
-                                                      line.timestamp -
-                                                          Duration(
-                                                            milliseconds:
-                                                                lyrics.offsetMs,
-                                                          ),
-                                                    )
-                                                : null,
-                                            borderRadius:
-                                                BorderRadius.circular(10),
-                                            child: AnimatedContainer(
-                                              duration: const Duration(
-                                                  milliseconds: 180),
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                horizontal: 12,
-                                                vertical: 8,
-                                              ),
-                                              decoration: BoxDecoration(
-                                                color: isCurrent
-                                                    ? EvalColors.accentSoft
-                                                    : Colors.transparent,
-                                                borderRadius:
-                                                    BorderRadius.circular(10),
-                                              ),
-                                              child: Row(
-                                                crossAxisAlignment:
-                                                    CrossAxisAlignment.start,
-                                                children: [
-                                                  Padding(
-                                                    padding:
-                                                        const EdgeInsets.only(
-                                                            top: 6),
-                                                    child: Container(
-                                                      width: 6,
-                                                      height: 6,
-                                                      decoration: BoxDecoration(
-                                                        shape: BoxShape.circle,
-                                                        color: isCurrent
-                                                            ? EvalColors.accent
-                                                            : Colors.transparent,
-                                                      ),
-                                                    ),
-                                                  ),
-                                                  const SizedBox(width: 10),
-                                                  Expanded(
-                                                    child: Column(
-                                                      crossAxisAlignment:
-                                                          CrossAxisAlignment
-                                                              .start,
-                                                      children: [
-                                                        Text(
-                                                          line.text,
-                                                          style: TextStyle(
-                                                            fontSize: isCurrent
-                                                                ? 15.5
-                                                                : 13.5,
-                                                            fontWeight: isCurrent
-                                                                ? FontWeight.w700
-                                                                : FontWeight.w400,
-                                                            color: isCurrent
-                                                                ? EvalColors
-                                                                    .textPrimary
-                                                                : EvalColors
-                                                                    .textSecondary,
-                                                            height: 1.35,
-                                                          ),
-                                                        ),
-                                                        if (translated != null &&
-                                                            translated
-                                                                .isNotEmpty) ...[
-                                                          const SizedBox(
-                                                              height: 2),
-                                                          Text(
-                                                            translated,
-                                                            style: TextStyle(
-                                                              fontSize: 12,
-                                                              color: isCurrent
-                                                                  ? EvalColors
-                                                                      .hiResGold
-                                                                  : EvalColors
-                                                                      .textMuted,
-                                                              height: 1.3,
-                                                            ),
-                                                          ),
-                                                        ],
-                                                      ],
-                                                    ),
-                                                  ),
-                                                ],
-                                              ),
-                                            ),
+                                    : _SyncedLyricsScrollBody(
+                                        scrollController: _scrollController,
+                                        lyrics: lyrics,
+                                        lineKeys: _lineKeys,
+                                        activeIndex: activeIndex,
+                                        showTranslation: _showTranslation,
+                                        isUserScrolling: _isUserScrolling,
+                                        onUserScroll: _onUserInteractedWithScroll,
+                                        onSnapToCurrent: _snapBackToActiveLine,
+                                        onTapLine: (line) {
+                                          final target = line.timestamp -
+                                              Duration(
+                                                milliseconds: lyrics.offsetMs,
+                                              );
+                                          controller.seek(
+                                            target.isNegative
+                                                ? Duration.zero
+                                                : target,
                                           );
+                                          _snapBackToActiveLine();
                                         },
                                       ),
                   ),
                 ],
               ),
       ),
+    );
+  }
+}
+
+class _SyncedLyricsScrollBody extends StatelessWidget {
+  const _SyncedLyricsScrollBody({
+    required this.scrollController,
+    required this.lyrics,
+    required this.lineKeys,
+    required this.activeIndex,
+    required this.showTranslation,
+    required this.isUserScrolling,
+    required this.onUserScroll,
+    required this.onSnapToCurrent,
+    required this.onTapLine,
+  });
+
+  final ScrollController scrollController;
+  final ParsedLyrics lyrics;
+  final List<GlobalKey> lineKeys;
+  final int activeIndex;
+  final bool showTranslation;
+  final bool isUserScrolling;
+  final VoidCallback onUserScroll;
+  final VoidCallback onSnapToCurrent;
+  final ValueChanged<LyricLine> onTapLine;
+
+  @override
+  Widget build(BuildContext context) {
+    return Stack(
+      children: [
+        Listener(
+          onPointerSignal: (event) {
+            if (event is PointerScrollEvent) {
+              onUserScroll();
+            }
+          },
+          child: NotificationListener<ScrollNotification>(
+            onNotification: (notification) {
+              if (notification is ScrollStartNotification &&
+                  notification.dragDetails != null) {
+                onUserScroll();
+              } else if (notification is UserScrollNotification &&
+                  notification.direction != ScrollDirection.idle) {
+                onUserScroll();
+              }
+              return false;
+            },
+            child: SingleChildScrollView(
+              controller: scrollController,
+              padding: const EdgeInsets.symmetric(vertical: 44),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: List.generate(lyrics.lines.length, (index) {
+                  final line = lyrics.lines[index];
+                  final isCurrent = index == activeIndex;
+                  final isPast =
+                      lyrics.isSynced && activeIndex >= 0 && index < activeIndex;
+                  final translated = showTranslation
+                      ? lyrics.translationForIndex(index)
+                      : null;
+
+                  final primaryTextColor = isCurrent
+                      ? Colors.white
+                      : (isPast
+                          ? EvalColors.textMuted
+                          : EvalColors.textSecondary);
+
+                  return Container(
+                    key: index < lineKeys.length ? lineKeys[index] : null,
+                    margin: const EdgeInsets.symmetric(vertical: 2),
+                    child: InkWell(
+                      onTap: lyrics.isSynced ? () => onTapLine(line) : null,
+                      borderRadius: BorderRadius.circular(12),
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 220),
+                        curve: Curves.easeOutCubic,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: isCurrent ? 11 : 8,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isCurrent
+                              ? EvalColors.accentSoft
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: isCurrent
+                                ? EvalColors.accent.withAlpha(90)
+                                : Colors.transparent,
+                          ),
+                        ),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            AnimatedContainer(
+                              duration: const Duration(milliseconds: 200),
+                              width: 3,
+                              height: isCurrent ? 22 : 0,
+                              margin: const EdgeInsets.only(top: 2),
+                              decoration: BoxDecoration(
+                                color: EvalColors.accent,
+                                borderRadius: BorderRadius.circular(99),
+                              ),
+                            ),
+                            SizedBox(width: isCurrent ? 10 : 6),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  AnimatedDefaultTextStyle(
+                                    duration: const Duration(milliseconds: 200),
+                                    style: TextStyle(
+                                      fontSize: isCurrent ? 17 : 14.5,
+                                      fontWeight: isCurrent
+                                          ? FontWeight.w700
+                                          : FontWeight.w400,
+                                      color: primaryTextColor,
+                                      height: 1.42,
+                                      letterSpacing: isCurrent ? 0.15 : 0.0,
+                                    ),
+                                    child: Text(line.text),
+                                  ),
+                                  if (translated != null &&
+                                      translated.isNotEmpty) ...[
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      translated,
+                                      style: TextStyle(
+                                        fontSize: isCurrent ? 13 : 12,
+                                        color: isCurrent
+                                            ? EvalColors.hiResGold
+                                            : EvalColors.textMuted,
+                                        height: 1.35,
+                                      ),
+                                    ),
+                                  ],
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+              ),
+            ),
+          ),
+        ),
+        if (isUserScrolling && lyrics.isSynced && activeIndex >= 0)
+          Positioned(
+            right: 10,
+            bottom: 10,
+            child: Material(
+              color: EvalColors.surfaceElevated,
+              elevation: 4,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(999),
+                side: BorderSide(color: EvalColors.accent.withAlpha(180)),
+              ),
+              child: InkWell(
+                onTap: onSnapToCurrent,
+                borderRadius: BorderRadius.circular(999),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 7,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.my_location_rounded,
+                        size: 13,
+                        color: EvalColors.accent,
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        'SYNC LINE',
+                        style: EvalTheme.monoStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.w700,
+                          color: EvalColors.textPrimary,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }
