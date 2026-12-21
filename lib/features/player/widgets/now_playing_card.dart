@@ -1,75 +1,103 @@
 import 'dart:io';
 
+import 'package:eval_audio/features/lyrics/fullscreen_lyrics_screen.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/features/player/widgets/tag_editor_dialog.dart';
+import 'package:eval_audio/features/settings/settings_models.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
-import 'package:eval_audio/ui/widgets/dot_matrix_disc.dart';
 import 'package:eval_audio/ui/widgets/dot_matrix_display.dart';
 import 'package:eval_audio/ui/widgets/dot_matrix_waveform.dart';
+import 'package:eval_audio/ui/widgets/vinyl_sleeve_disc.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-class NowPlayingCard extends ConsumerStatefulWidget {
+class NowPlayingCard extends ConsumerWidget {
   const NowPlayingCard({super.key, this.compact = false});
 
   final bool compact;
 
   @override
-  ConsumerState<NowPlayingCard> createState() => _NowPlayingCardState();
-}
-
-class _NowPlayingCardState extends ConsumerState<NowPlayingCard> {
-  bool _preferDotDisc = false;
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final state = ref.watch(playerControllerProvider);
     final controller = ref.read(playerControllerProvider.notifier);
     final track = state.currentTrack;
-    final coverPath = track?.coverArtPath;
-    final isRemoteCover = track?.isRemoteCoverArt ?? false;
-    final hasValidCover = coverPath != null &&
-        coverPath.isNotEmpty &&
-        (isRemoteCover || File(coverPath).existsSync());
 
-    final discSize = widget.compact ? 152.0 : 168.0;
-    final coreVisual = hasValidCover && !_preferDotDisc
-        ? _CoverArtFrame(
-            coverPath: coverPath,
-            isRemote: isRemoteCover,
-            size: discSize,
-            isPlaying: state.isPlaying,
-            badge: track!.extension,
-          )
-        : DotMatrixDisc(
-            isPlaying: state.isPlaying,
-            size: discSize,
-            centerLabel: track?.extension ?? 'EVAL',
-          );
+    final tapAction = (state.hasTrack || state.filteredLibraryTracks.isNotEmpty)
+        ? controller.playOrPause
+        : null;
+    final sleeveSize = compact ? 128.0 : 148.0;
 
-    // Only attach toggle tooltip when cover art exists so hover never obscures
-    // the rotating Dot-Matrix turntable disc.
-    final Widget artworkWidget = hasValidCover
-        ? GestureDetector(
-            onTap: () => setState(() => _preferDotDisc = !_preferDotDisc),
-            child: Tooltip(
-              message: _preferDotDisc
-                  ? 'Tap to show Cover Art'
-                  : 'Tap to show Dot-Matrix Disc',
-              child: coreVisual,
-            ),
-          )
-        : coreVisual;
+    final Widget artworkWidget = switch (state.albumArtStyle) {
+      EvalAlbumArtStyle.vinylDisc => VinylSleeveDisc(
+          isPlaying: state.isPlaying,
+          coverPath: track?.coverArtPath,
+          isRemoteCover: track?.isRemoteCoverArt ?? false,
+          badge: track?.extension ?? 'EVAL',
+          isLossless: track?.isLossless ?? false,
+          playbackRate: state.playbackRate,
+          sleeveSize: sleeveSize,
+          onTap: tapAction,
+        ),
+      EvalAlbumArtStyle.staticCover => _StaticCoverArt(
+          size: sleeveSize,
+          coverPath: track?.coverArtPath,
+          isRemoteCover: track?.isRemoteCoverArt ?? false,
+          badge: track?.extension ?? 'EVAL',
+          isLossless: track?.isLossless ?? false,
+          onTap: tapAction,
+        ),
+      EvalAlbumArtStyle.minimal => _MinimalDeckBadge(
+          isPlaying: state.isPlaying,
+          badge: track?.extension ?? 'EVAL',
+          isLossless: track?.isLossless ?? false,
+          onTap: tapAction,
+        ),
+    };
 
     return BentoCard(
       label: 'Now Playing',
       isActive: state.isPlaying,
+      transparentHero: true,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
           if (track != null && !track.isRemoteStream) ...[
+            Tooltip(
+              message: track.isFavorite
+                  ? 'Remove Favorite (synced via LAN)'
+                  : 'Mark Favorite (synced via LAN)',
+              child: InkWell(
+                onTap: () => controller.toggleFavorite(track),
+                borderRadius: BorderRadius.circular(8),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  padding: const EdgeInsets.all(5),
+                  decoration: BoxDecoration(
+                    color: track.isFavorite
+                        ? EvalColors.accentSoft
+                        : EvalColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: track.isFavorite
+                          ? EvalColors.accent.withAlpha(155)
+                          : EvalColors.border,
+                    ),
+                  ),
+                  child: Icon(
+                    track.isFavorite
+                        ? Icons.favorite_rounded
+                        : Icons.favorite_border_rounded,
+                    size: 13,
+                    color: track.isFavorite
+                        ? EvalColors.accent
+                        : EvalColors.textSecondary,
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 6),
             Tooltip(
               message: 'Auto-Tag, Fix Title/Artist & Cover Art',
               child: InkWell(
@@ -105,6 +133,29 @@ class _NowPlayingCardState extends ConsumerState<NowPlayingCard> {
                 ),
               ),
             ),
+            const SizedBox(width: 6),
+          ],
+          if (track != null) ...[
+            Tooltip(
+              message: 'Fullscreen Immersive Lyrics',
+              child: InkWell(
+                onTap: () => FullscreenLyricsScreen.open(context),
+                borderRadius: BorderRadius.circular(8),
+                child: Container(
+                  padding: const EdgeInsets.all(5),
+                  decoration: BoxDecoration(
+                    color: EvalColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: EvalColors.border),
+                  ),
+                  child: const Icon(
+                    Icons.open_in_full_rounded,
+                    size: 13,
+                    color: EvalColors.textSecondary,
+                  ),
+                ),
+              ),
+            ),
             const SizedBox(width: 8),
           ],
           _StatusBadge(
@@ -117,7 +168,7 @@ class _NowPlayingCardState extends ConsumerState<NowPlayingCard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (widget.compact)
+          if (compact)
             Column(
               children: [
                 artworkWidget,
@@ -129,7 +180,7 @@ class _NowPlayingCardState extends ConsumerState<NowPlayingCard> {
             Row(
               children: [
                 artworkWidget,
-                const SizedBox(width: 24),
+                const SizedBox(width: 20),
                 Expanded(child: _TrackIdentity(state: state, centered: false)),
               ],
             ),
@@ -141,76 +192,142 @@ class _NowPlayingCardState extends ConsumerState<NowPlayingCard> {
   }
 }
 
-class _CoverArtFrame extends StatelessWidget {
-  const _CoverArtFrame({
-    required this.coverPath,
-    required this.isRemote,
+class _StaticCoverArt extends StatelessWidget {
+  const _StaticCoverArt({
     required this.size,
-    required this.isPlaying,
+    required this.coverPath,
+    required this.isRemoteCover,
     required this.badge,
+    required this.isLossless,
+    this.onTap,
   });
 
-  final String coverPath;
-  final bool isRemote;
   final double size;
-  final bool isPlaying;
+  final String? coverPath;
+  final bool isRemoteCover;
   final String badge;
+  final bool isLossless;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    final fallback = DotMatrixDisc(
-      isPlaying: isPlaying,
-      size: size,
-      centerLabel: badge,
-    );
+    final hasFile = coverPath != null &&
+        coverPath!.isNotEmpty &&
+        !isRemoteCover &&
+        File(coverPath!).existsSync();
+    final accent = isLossless ? EvalColors.hiResGold : EvalColors.accent;
 
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-          color: isPlaying ? EvalColors.accent : EvalColors.borderActive,
-          width: 1.5,
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: size,
+        height: size,
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(16),
+          color: EvalColors.background,
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withAlpha(165),
+              blurRadius: 18,
+              offset: const Offset(0, 6),
+            ),
+          ],
         ),
-        color: EvalColors.background,
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          isRemote
-              ? Image.network(
-                  coverPath,
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => fallback,
-                )
-              : Image.file(
-                  File(coverPath),
-                  fit: BoxFit.cover,
-                  errorBuilder: (_, _, _) => fallback,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (hasFile)
+                Image.file(File(coverPath!), fit: BoxFit.cover)
+              else if (isRemoteCover &&
+                  coverPath != null &&
+                  coverPath!.isNotEmpty)
+                Image.network(coverPath!, fit: BoxFit.cover)
+              else
+                Center(
+                  child: Icon(
+                    Icons.album_rounded,
+                    size: size * 0.36,
+                    color: accent,
+                  ),
                 ),
-          Positioned(
-            right: 8,
-            bottom: 8,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-              decoration: BoxDecoration(
-                color: EvalColors.background.withAlpha(210),
-                borderRadius: BorderRadius.circular(6),
-                border: Border.all(color: EvalColors.borderActive),
+              Positioned(
+                left: 8,
+                bottom: 8,
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withAlpha(155),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    badge,
+                    style: EvalTheme.monoStyle(
+                      fontSize: 9,
+                      fontWeight: FontWeight.w700,
+                      color: accent,
+                    ),
+                  ),
+                ),
               ),
-              child: Text(
-                badge,
-                style: EvalTheme.monoStyle(
-                  fontSize: 9.5,
-                  fontWeight: FontWeight.w700,
-                  color: isPlaying ? EvalColors.accent : EvalColors.textPrimary,
-                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MinimalDeckBadge extends StatelessWidget {
+  const _MinimalDeckBadge({
+    required this.isPlaying,
+    required this.badge,
+    required this.isLossless,
+    this.onTap,
+  });
+
+  final bool isPlaying;
+  final String badge;
+  final bool isLossless;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final accent = isLossless ? EvalColors.hiResGold : EvalColors.accent;
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 72,
+        height: 72,
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: EvalColors.background.withAlpha(185),
+          border: Border.all(
+            color: isPlaying ? accent : EvalColors.borderActive,
+            width: 1.5,
+          ),
+        ),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              isPlaying ? Icons.graphic_eq_rounded : Icons.play_arrow_rounded,
+              size: 24,
+              color: accent,
+            ),
+            const SizedBox(height: 2),
+            Text(
+              badge,
+              style: EvalTheme.monoStyle(
+                fontSize: 8.5,
+                fontWeight: FontWeight.w700,
+                color: EvalColors.textSecondary,
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

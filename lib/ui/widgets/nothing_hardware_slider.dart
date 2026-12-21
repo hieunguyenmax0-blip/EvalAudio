@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 /// Bespoke Nothing OS / Teenage Engineering tactile hardware slider.
 ///
@@ -30,6 +31,7 @@ class NothingDotSlider extends StatefulWidget {
     this.embedded = false,
     this.trailing,
     this.onDragStateChanged,
+    this.enableHaptics = false,
   });
 
   final double value;
@@ -47,6 +49,7 @@ class NothingDotSlider extends StatefulWidget {
   final bool embedded;
   final Widget? trailing;
   final ValueChanged<bool>? onDragStateChanged;
+  final bool enableHaptics;
 
   @override
   State<NothingDotSlider> createState() => _NothingDotSliderState();
@@ -55,6 +58,8 @@ class NothingDotSlider extends StatefulWidget {
 class _NothingDotSliderState extends State<NothingDotSlider> {
   bool _isHovered = false;
   bool _isDragging = false;
+  int _lastHapticBucket = -1;
+  bool _wasAtDetent = false;
 
   double get _normalized {
     final span = widget.max - widget.min;
@@ -72,6 +77,9 @@ class _NothingDotSliderState extends State<NothingDotSlider> {
   void _setDragging(bool dragging) {
     if (_isDragging == dragging) return;
     setState(() => _isDragging = dragging);
+    if (dragging && widget.enableHaptics) {
+      HapticFeedback.selectionClick();
+    }
     widget.onDragStateChanged?.call(dragging);
   }
 
@@ -85,8 +93,21 @@ class _NothingDotSliderState extends State<NothingDotSlider> {
     if (detent != null) {
       final snapRadius = (widget.max - widget.min) * 0.025;
       if ((raw - detent).abs() <= snapRadius) {
+        if (!_wasAtDetent && widget.enableHaptics) {
+          HapticFeedback.lightImpact();
+        }
+        _wasAtDetent = true;
         widget.onChanged(detent);
         return;
+      }
+    }
+    _wasAtDetent = false;
+
+    final bucket = (ratio * 20).round();
+    if (bucket != _lastHapticBucket) {
+      _lastHapticBucket = bucket;
+      if (widget.enableHaptics) {
+        HapticFeedback.selectionClick();
       }
     }
     widget.onChanged(raw);

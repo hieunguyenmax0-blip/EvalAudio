@@ -19,11 +19,13 @@ class SplitStudioCard extends ConsumerStatefulWidget {
   const SplitStudioCard({
     super.key,
     this.maxHeight = 420,
+    this.expandHeight = false,
     this.initialFilePath,
     this.onSplitImported,
   });
 
   final double maxHeight;
+  final bool expandHeight;
   final String? initialFilePath;
   final VoidCallback? onSplitImported;
 
@@ -385,6 +387,7 @@ class _SplitStudioCardState extends ConsumerState<SplitStudioCard> {
     return BentoCard(
       label: 'Split Studio • 3-Tier Lossless',
       isActive: _isSplitting || _segments.isNotEmpty,
+      expandChild: widget.expandHeight,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -424,7 +427,7 @@ class _SplitStudioCardState extends ConsumerState<SplitStudioCard> {
         ],
       ),
       child: SizedBox(
-        height: widget.maxHeight,
+        height: widget.expandHeight ? double.infinity : widget.maxHeight,
         child: _isCheckingFfmpeg
             ? const Center(
                 child: CircularProgressIndicator(

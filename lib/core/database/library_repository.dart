@@ -15,6 +15,7 @@ class CachedLyricsRecord {
     this.isInstrumental = false,
     this.offsetMs = 0,
     this.translatedLrc,
+    this.updatedAtMs = 0,
   });
 
   final String trackId;
@@ -24,6 +25,22 @@ class CachedLyricsRecord {
   final bool isInstrumental;
   final int offsetMs;
   final String? translatedLrc;
+  final int updatedAtMs;
+}
+
+/// User-created custom playlist stored in SQLite.
+class PlaylistRecord {
+  const PlaylistRecord({
+    required this.id,
+    required this.name,
+    required this.trackIds,
+    required this.updatedAtMs,
+  });
+
+  final String id;
+  final String name;
+  final List<String> trackIds;
+  final int updatedAtMs;
 }
 
 /// Persistence contract for EvalAudio's local music library, lyrics & state.
@@ -31,13 +48,20 @@ abstract class LibraryRepository {
   Future<void> initialize();
   Future<List<AudioTrack>> getAllTracks();
   Future<void> upsertTracks(List<AudioTrack> tracks);
+  Future<void> deleteTrack(String trackId);
   Future<void> clearTracks();
+  Future<List<PlaylistRecord>> getPlaylists();
+  Future<PlaylistRecord> createPlaylist(String name);
+  Future<void> deletePlaylist(String playlistId);
+  Future<void> addTrackToPlaylist(String playlistId, String trackId);
+  Future<void> removeTrackFromPlaylist(String playlistId, String trackId);
   Future<List<String>> getWatchedFolders();
   Future<void> addWatchedFolder(String folderPath);
   Future<void> removeWatchedFolder(String folderPath);
   Future<String?> getSetting(String key);
   Future<void> setSetting(String key, String value);
   Future<CachedLyricsRecord?> getCachedLyrics(String trackId);
+  Future<List<CachedLyricsRecord>> getAllCachedLyrics();
   Future<void> saveCachedLyrics({
     required String trackId,
     required String rawLrc,
@@ -46,9 +70,11 @@ abstract class LibraryRepository {
     bool isInstrumental = false,
     int offsetMs = 0,
     String? translatedLrc,
+    int? updatedAtMs,
   });
   Future<String?> getCoverCacheDirectory();
   Future<String?> getDownloadsDirectory();
+  Future<String?> getSyncedAudioDirectory();
   Future<void> dispose();
 }
 
@@ -59,19 +85,23 @@ class SqliteLibraryRepository implements LibraryRepository {
     Database? database,
     String? coverCacheDir,
     String? downloadsDir,
+    String? syncedAudioDir,
   })  : _db = database,
         _coverCacheDir = coverCacheDir,
-        _downloadsDir = downloadsDir;
+        _downloadsDir = downloadsDir,
+        _syncedAudioDir = syncedAudioDir;
 
   /// Creates an in-memory SQLite instance ideal for fast unit/integration tests.
   factory SqliteLibraryRepository.inMemory({
     String? coverCacheDir,
     String? downloadsDir,
+    String? syncedAudioDir,
   }) {
     final repo = SqliteLibraryRepository(
       database: sqlite3.openInMemory(),
       coverCacheDir: coverCacheDir,
       downloadsDir: downloadsDir,
+      syncedAudioDir: syncedAudioDir,
     );
     repo._migrate(repo._db!);
     return repo;
@@ -80,6 +110,7 @@ class SqliteLibraryRepository implements LibraryRepository {
   Database? _db;
   String? _coverCacheDir;
   String? _downloadsDir;
+  String? _syncedAudioDir;
   bool _initialized = false;
 
   Database get _requireDb {
@@ -103,8 +134,10 @@ class SqliteLibraryRepository implements LibraryRepository {
       final dbPath = p.join(supportDir.path, 'eval_audio_library.db');
       _coverCacheDir ??= p.join(supportDir.path, 'cover_cache');
       _downloadsDir ??= p.join(supportDir.path, 'eval_downloads');
+      _syncedAudioDir ??= p.join(supportDir.path, 'synced_audio');
       await Directory(_coverCacheDir!).create(recursive: true);
       await Directory(_downloadsDir!).create(recursive: true);
+      await Directory(_syncedAudioDir!).create(recursive: true);
 
       final db = sqlite3.open(dbPath);
       db.execute('PRAGMA journal_mode = WAL;');
@@ -134,14 +167,20 @@ class SqliteLibraryRepository implements LibraryRepository {
         bitrate_bps INTEGER,
         track_number INTEGER,
         file_modified_ms INTEGER,
+        is_favorite INTEGER NOT NULL DEFAULT 0,
         updated_at_ms INTEGER NOT NULL
       );
     ''');
 
     final columns = db.select('PRAGMA table_info(tracks);');
-    final hasGenreColumn = columns.any((col) => col['name'] == 'genre');
-    if (!hasGenreColumn) {
+    final trackColNames = columns.map((col) => col['name'] as String).toSet();
+    if (!trackColNames.contains('genre')) {
       db.execute('ALTER TABLE tracks ADD COLUMN genre TEXT;');
+    }
+    if (!trackColNames.contains('is_favorite')) {
+      db.execute(
+        'ALTER TABLE tracks ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0;',
+      );
     }
 
     db.execute('''
@@ -193,6 +232,23 @@ class SqliteLibraryRepository implements LibraryRepository {
         'ALTER TABLE lyrics_cache ADD COLUMN translated_lrc TEXT;',
       );
     }
+
+    db.execute('''
+      CREATE TABLE IF NOT EXISTS playlists (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );
+    ''');
+
+    db.execute('''
+      CREATE TABLE IF NOT EXISTS playlist_tracks (
+        playlist_id TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        position INTEGER NOT NULL,
+        PRIMARY KEY (playlist_id, track_id)
+      );
+    ''');
   }
 
   @override
@@ -201,7 +257,7 @@ class SqliteLibraryRepository implements LibraryRepository {
     final rows = _requireDb.select('''
       SELECT id, path, title, artist, album, extension, duration_ms,
              cover_art_path, genre, sample_rate_hz, bitrate_bps, track_number,
-             file_modified_ms
+             file_modified_ms, is_favorite, updated_at_ms
       FROM tracks
       ORDER BY LOWER(album) ASC,
                COALESCE(track_number, 999999) ASC,
@@ -210,9 +266,11 @@ class SqliteLibraryRepository implements LibraryRepository {
 
     return rows.map((row) {
       final durationMs = row['duration_ms'] as int?;
+      final rawPath = row['path'] as String;
+      final cleanPath = AudioTrack.normalizeLocalPath(rawPath);
       return AudioTrack(
         id: row['id'] as String,
-        path: row['path'] as String,
+        path: cleanPath,
         title: row['title'] as String,
         artist: row['artist'] as String,
         album: row['album'] as String,
@@ -225,6 +283,8 @@ class SqliteLibraryRepository implements LibraryRepository {
         bitrateBps: row['bitrate_bps'] as int?,
         trackNumber: row['track_number'] as int?,
         fileModifiedMs: row['file_modified_ms'] as int?,
+        isFavorite: ((row['is_favorite'] as int?) ?? 0) == 1,
+        updatedAtMs: (row['updated_at_ms'] as int?) ?? 0,
       );
     }).toList(growable: false);
   }
@@ -234,14 +294,14 @@ class SqliteLibraryRepository implements LibraryRepository {
     if (tracks.isEmpty) return;
     await initialize();
     final db = _requireDb;
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
 
     final stmt = db.prepare('''
       INSERT INTO tracks (
         id, path, title, artist, album, extension, duration_ms,
         cover_art_path, genre, sample_rate_hz, bitrate_bps, track_number,
-        file_modified_ms, updated_at_ms
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        file_modified_ms, is_favorite, updated_at_ms
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         path = excluded.path,
         title = excluded.title,
@@ -255,6 +315,7 @@ class SqliteLibraryRepository implements LibraryRepository {
         bitrate_bps = excluded.bitrate_bps,
         track_number = excluded.track_number,
         file_modified_ms = excluded.file_modified_ms,
+        is_favorite = excluded.is_favorite,
         updated_at_ms = excluded.updated_at_ms;
     ''');
 
@@ -275,7 +336,8 @@ class SqliteLibraryRepository implements LibraryRepository {
           t.bitrateBps,
           t.trackNumber,
           t.fileModifiedMs,
-          nowMs,
+          t.isFavorite ? 1 : 0,
+          t.updatedAtMs > 0 ? t.updatedAtMs : nowMs,
         ]);
       }
       db.execute('COMMIT;');
@@ -288,9 +350,108 @@ class SqliteLibraryRepository implements LibraryRepository {
   }
 
   @override
+  Future<void> deleteTrack(String trackId) async {
+    await initialize();
+    final db = _requireDb;
+    db.execute('DELETE FROM tracks WHERE id = ?;', [trackId]);
+    db.execute('DELETE FROM playlist_tracks WHERE track_id = ?;', [trackId]);
+  }
+
+  @override
   Future<void> clearTracks() async {
     await initialize();
     _requireDb.execute('DELETE FROM tracks;');
+    _requireDb.execute('DELETE FROM playlist_tracks;');
+  }
+
+  @override
+  Future<List<PlaylistRecord>> getPlaylists() async {
+    await initialize();
+    final db = _requireDb;
+    final plRows = db.select(
+      'SELECT id, name, updated_at_ms FROM playlists ORDER BY updated_at_ms DESC;',
+    );
+    final result = <PlaylistRecord>[];
+    for (final row in plRows) {
+      final plId = row['id'] as String;
+      final trackRows = db.select(
+        'SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC;',
+        [plId],
+      );
+      result.add(
+        PlaylistRecord(
+          id: plId,
+          name: row['name'] as String,
+          trackIds: trackRows
+              .map((r) => r['track_id'] as String)
+              .toList(growable: false),
+          updatedAtMs: (row['updated_at_ms'] as int?) ?? 0,
+        ),
+      );
+    }
+    return result;
+  }
+
+  @override
+  Future<PlaylistRecord> createPlaylist(String name) async {
+    await initialize();
+    final clean = name.trim().isEmpty ? 'Untitled Playlist' : name.trim();
+    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final id = 'pl_${nowMs}_${clean.hashCode.abs()}';
+    _requireDb.execute(
+      'INSERT INTO playlists (id, name, updated_at_ms) VALUES (?, ?, ?);',
+      [id, clean, nowMs],
+    );
+    return PlaylistRecord(
+      id: id,
+      name: clean,
+      trackIds: const [],
+      updatedAtMs: nowMs,
+    );
+  }
+
+  @override
+  Future<void> deletePlaylist(String playlistId) async {
+    await initialize();
+    final db = _requireDb;
+    db.execute('DELETE FROM playlist_tracks WHERE playlist_id = ?;', [playlistId]);
+    db.execute('DELETE FROM playlists WHERE id = ?;', [playlistId]);
+  }
+
+  @override
+  Future<void> addTrackToPlaylist(String playlistId, String trackId) async {
+    await initialize();
+    final db = _requireDb;
+    final maxRow = db.select(
+      'SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_tracks WHERE playlist_id = ?;',
+      [playlistId],
+    );
+    final nextPos = ((maxRow.first['max_pos'] as int?) ?? -1) + 1;
+    db.execute(
+      '''
+      INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_id, position)
+      VALUES (?, ?, ?);
+      ''',
+      [playlistId, trackId, nextPos],
+    );
+    db.execute(
+      'UPDATE playlists SET updated_at_ms = ? WHERE id = ?;',
+      [DateTime.now().toUtc().millisecondsSinceEpoch, playlistId],
+    );
+  }
+
+  @override
+  Future<void> removeTrackFromPlaylist(String playlistId, String trackId) async {
+    await initialize();
+    final db = _requireDb;
+    db.execute(
+      'DELETE FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?;',
+      [playlistId, trackId],
+    );
+    db.execute(
+      'UPDATE playlists SET updated_at_ms = ? WHERE id = ?;',
+      [DateTime.now().toUtc().millisecondsSinceEpoch, playlistId],
+    );
   }
 
   @override
@@ -353,7 +514,7 @@ class SqliteLibraryRepository implements LibraryRepository {
     final rows = _requireDb.select(
       '''
       SELECT track_id, raw_lrc, source_label, is_synced,
-             is_instrumental, offset_ms, translated_lrc
+             is_instrumental, offset_ms, translated_lrc, updated_at_ms
       FROM lyrics_cache
       WHERE track_id = ?
       LIMIT 1;
@@ -370,7 +531,30 @@ class SqliteLibraryRepository implements LibraryRepository {
       isInstrumental: ((row['is_instrumental'] as int?) ?? 0) == 1,
       offsetMs: (row['offset_ms'] as int?) ?? 0,
       translatedLrc: row['translated_lrc'] as String?,
+      updatedAtMs: (row['updated_at_ms'] as int?) ?? 0,
     );
+  }
+
+  @override
+  Future<List<CachedLyricsRecord>> getAllCachedLyrics() async {
+    await initialize();
+    final rows = _requireDb.select('''
+      SELECT track_id, raw_lrc, source_label, is_synced,
+             is_instrumental, offset_ms, translated_lrc, updated_at_ms
+      FROM lyrics_cache;
+    ''');
+    return rows.map((row) {
+      return CachedLyricsRecord(
+        trackId: row['track_id'] as String,
+        rawLrc: row['raw_lrc'] as String,
+        sourceLabel: row['source_label'] as String,
+        isSynced: (row['is_synced'] as int) == 1,
+        isInstrumental: ((row['is_instrumental'] as int?) ?? 0) == 1,
+        offsetMs: (row['offset_ms'] as int?) ?? 0,
+        translatedLrc: row['translated_lrc'] as String?,
+        updatedAtMs: (row['updated_at_ms'] as int?) ?? 0,
+      );
+    }).toList(growable: false);
   }
 
   @override
@@ -382,6 +566,7 @@ class SqliteLibraryRepository implements LibraryRepository {
     bool isInstrumental = false,
     int offsetMs = 0,
     String? translatedLrc,
+    int? updatedAtMs,
   }) async {
     await initialize();
     _requireDb.execute(
@@ -408,7 +593,7 @@ class SqliteLibraryRepository implements LibraryRepository {
         isInstrumental ? 1 : 0,
         offsetMs,
         translatedLrc,
-        DateTime.now().millisecondsSinceEpoch,
+        updatedAtMs ?? DateTime.now().toUtc().millisecondsSinceEpoch,
       ],
     );
   }
@@ -426,6 +611,12 @@ class SqliteLibraryRepository implements LibraryRepository {
   }
 
   @override
+  Future<String?> getSyncedAudioDirectory() async {
+    await initialize();
+    return _syncedAudioDir;
+  }
+
+  @override
   Future<void> dispose() async {
     _db?.close();
     _db = null;
@@ -439,6 +630,7 @@ class InMemoryLibraryRepository implements LibraryRepository {
   final Set<String> _folders = {};
   final Map<String, String> _settings = {};
   final Map<String, CachedLyricsRecord> _lyrics = {};
+  final Map<String, PlaylistRecord> _playlists = {};
 
   @override
   Future<void> initialize() async {}
@@ -455,7 +647,71 @@ class InMemoryLibraryRepository implements LibraryRepository {
   }
 
   @override
-  Future<void> clearTracks() async => _tracks.clear();
+  Future<void> deleteTrack(String trackId) async {
+    _tracks.remove(trackId);
+    for (final entry in _playlists.entries.toList()) {
+      final filtered =
+          entry.value.trackIds.where((id) => id != trackId).toList(growable: false);
+      _playlists[entry.key] = PlaylistRecord(
+        id: entry.value.id,
+        name: entry.value.name,
+        trackIds: filtered,
+        updatedAtMs: entry.value.updatedAtMs,
+      );
+    }
+  }
+
+  @override
+  Future<void> clearTracks() async {
+    _tracks.clear();
+  }
+
+  @override
+  Future<List<PlaylistRecord>> getPlaylists() async =>
+      _playlists.values.toList(growable: false);
+
+  @override
+  Future<PlaylistRecord> createPlaylist(String name) async {
+    final clean = name.trim().isEmpty ? 'Untitled Playlist' : name.trim();
+    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final id = 'pl_${nowMs}_${_playlists.length}';
+    final rec = PlaylistRecord(
+      id: id,
+      name: clean,
+      trackIds: const [],
+      updatedAtMs: nowMs,
+    );
+    _playlists[id] = rec;
+    return rec;
+  }
+
+  @override
+  Future<void> deletePlaylist(String playlistId) async =>
+      _playlists.remove(playlistId);
+
+  @override
+  Future<void> addTrackToPlaylist(String playlistId, String trackId) async {
+    final pl = _playlists[playlistId];
+    if (pl == null || pl.trackIds.contains(trackId)) return;
+    _playlists[playlistId] = PlaylistRecord(
+      id: pl.id,
+      name: pl.name,
+      trackIds: [...pl.trackIds, trackId],
+      updatedAtMs: DateTime.now().toUtc().millisecondsSinceEpoch,
+    );
+  }
+
+  @override
+  Future<void> removeTrackFromPlaylist(String playlistId, String trackId) async {
+    final pl = _playlists[playlistId];
+    if (pl == null) return;
+    _playlists[playlistId] = PlaylistRecord(
+      id: pl.id,
+      name: pl.name,
+      trackIds: pl.trackIds.where((id) => id != trackId).toList(growable: false),
+      updatedAtMs: DateTime.now().toUtc().millisecondsSinceEpoch,
+    );
+  }
 
   @override
   Future<List<String>> getWatchedFolders() async =>
@@ -481,6 +737,10 @@ class InMemoryLibraryRepository implements LibraryRepository {
       _lyrics[trackId];
 
   @override
+  Future<List<CachedLyricsRecord>> getAllCachedLyrics() async =>
+      _lyrics.values.toList(growable: false);
+
+  @override
   Future<void> saveCachedLyrics({
     required String trackId,
     required String rawLrc,
@@ -489,6 +749,7 @@ class InMemoryLibraryRepository implements LibraryRepository {
     bool isInstrumental = false,
     int offsetMs = 0,
     String? translatedLrc,
+    int? updatedAtMs,
   }) async {
     _lyrics[trackId] = CachedLyricsRecord(
       trackId: trackId,
@@ -498,6 +759,7 @@ class InMemoryLibraryRepository implements LibraryRepository {
       isInstrumental: isInstrumental,
       offsetMs: offsetMs,
       translatedLrc: translatedLrc,
+      updatedAtMs: updatedAtMs ?? DateTime.now().toUtc().millisecondsSinceEpoch,
     );
   }
 
@@ -506,6 +768,9 @@ class InMemoryLibraryRepository implements LibraryRepository {
 
   @override
   Future<String?> getDownloadsDirectory() async => null;
+
+  @override
+  Future<String?> getSyncedAudioDirectory() async => null;
 
   @override
   Future<void> dispose() async {}

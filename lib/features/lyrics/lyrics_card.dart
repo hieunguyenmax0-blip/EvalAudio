@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/lyrics/lrc_parser.dart';
 import 'package:eval_audio/core/lyrics/lyrics_service.dart';
+import 'package:eval_audio/features/lyrics/fullscreen_lyrics_screen.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
@@ -19,9 +20,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 ///   the user.
 /// - Instrumental Guard, Manual Search (LRCLIB + NetEase), and `±0.5s` Offset.
 class LyricsCard extends ConsumerStatefulWidget {
-  const LyricsCard({super.key, this.maxHeight = 420});
+  const LyricsCard({
+    super.key,
+    this.maxHeight = 420,
+    this.expandHeight = false,
+    this.onOpenLibrary,
+  });
 
   final double maxHeight;
+  final bool expandHeight;
+  final VoidCallback? onOpenLibrary;
 
   @override
   ConsumerState<LyricsCard> createState() => _LyricsCardState();
@@ -90,14 +98,27 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
     if (!force && (_isUserScrolling || index == _lastActiveIndex)) return;
     _lastActiveIndex = index;
     if (index < 0 || index >= _lineKeys.length) return;
+    if (!_scrollController.hasClients) return;
 
     final ctx = _lineKeys[index].currentContext;
     if (ctx == null) return;
+    final renderObject = ctx.findRenderObject();
+    if (renderObject == null || !renderObject.attached) return;
+
+    // Scroll strictly inside THIS lyrics ScrollController — NEVER use
+    // Scrollable.ensureVisible, which hijacks outer scroll views (like Signal
+    // Telemetry below on mobile or outer panels).
+    final viewport = RenderAbstractViewport.maybeOf(renderObject);
+    if (viewport == null) return;
+    final revealed = viewport.getOffsetToReveal(renderObject, 0.36);
+    final maxExtent = _scrollController.position.maxScrollExtent;
+    final targetOffset = revealed.offset.clamp(0.0, maxExtent);
+
+    if ((targetOffset - _scrollController.offset).abs() < 1.5) return;
 
     unawaited(
-      Scrollable.ensureVisible(
-        ctx,
-        alignment: 0.36,
+      _scrollController.animateTo(
+        targetOffset,
         duration: const Duration(milliseconds: 320),
         curve: Curves.easeOutCubic,
       ),
@@ -380,10 +401,129 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
       _lastActiveIndex = activeIndex;
     }
 
+    final bodyContent = track == null
+        ? const _EmptyLyricsState(
+            icon: Icons.lyrics_outlined,
+            title: 'NO TRACK PLAYING',
+            subtitle:
+                'Zero-key synced lyrics (LRCLIB + NetEase + Local .lrc). Instrumental tracks are hidden automatically.',
+          )
+        : Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              // Quick track switcher right inside Lyrics so changing songs
+              // or hopping back to Library takes 1 natural click.
+              _LyricsTrackBar(
+                track: track,
+                trackPositionLabel: state.queue.isNotEmpty
+                    ? '${state.currentIndex + 1}/${state.queue.length}'
+                    : null,
+                onPrevious: state.queue.length > 1 ? controller.previous : null,
+                onNext: state.queue.length > 1 ? controller.next : null,
+                onOpenLibrary: widget.onOpenLibrary,
+              ),
+              const SizedBox(height: 8),
+              _LyricsToolbar(
+                isInstrumental: isInstrumental,
+                isManualSearchOpen: _showManualSearch,
+                isBusy: _isLoading || _isAiBusy,
+                hasLyrics:
+                    lyrics != null && !lyrics.isEmpty && !isInstrumental,
+                isSynced: lyrics?.isSynced ?? false,
+                offsetMs: lyrics?.offsetMs ?? 0,
+                onToggleSearch: () =>
+                    setState(() => _showManualSearch = !_showManualSearch),
+                onRefresh: () => _loadLyrics(track, forceRefresh: true),
+                onToggleInstrumental: () => _toggleInstrumental(track),
+                onNudgeOffset: (delta) => _nudgeOffset(track, delta),
+              ),
+              if (_statusMessage != null) ...[
+                const SizedBox(height: 8),
+                Text(
+                  _statusMessage!,
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: EvalColors.hiResGold,
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Expanded(
+                child: _showManualSearch
+                    ? _ManualSearchPanel(
+                        controller: _searchCtrl,
+                        isSearching: _isSearchingManual,
+                        results: _manualResults,
+                        onSearch: _runManualSearch,
+                        onSelect: (c) => _applyManualCandidate(track, c),
+                      )
+                    : (_isLoading || _isAiBusy)
+                        ? Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: EvalColors.accent,
+                                ),
+                                const SizedBox(height: 12),
+                                Text(
+                                  _isAiBusy
+                                      ? 'AI processing audio...'
+                                      : 'Searching LRCLIB & NetEase...',
+                                  style: const TextStyle(
+                                    color: EvalColors.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          )
+                        : isInstrumental
+                            ? _InstrumentalView(
+                                trackTitle: track.title,
+                                onOverrideSearch: () => setState(
+                                  () => _showManualSearch = true,
+                                ),
+                              )
+                            : (lyrics == null || lyrics.isEmpty)
+                                ? const _EmptyLyricsState(
+                                    icon: Icons.lyrics_outlined,
+                                    title: 'NO LYRICS FOUND',
+                                    subtitle:
+                                        'Tap SEARCH to pick from LRCLIB & NetEase manually, or tap INST if this track has no vocals.',
+                                  )
+                                : _SyncedLyricsScrollBody(
+                                    scrollController: _scrollController,
+                                    lyrics: lyrics,
+                                    lineKeys: _lineKeys,
+                                    activeIndex: activeIndex,
+                                    showTranslation: _showTranslation,
+                                    fontScale: state.lyricsFontScale,
+                                    isUserScrolling: _isUserScrolling,
+                                    onUserScroll: _onUserInteractedWithScroll,
+                                    onSnapToCurrent: _snapBackToActiveLine,
+                                    onTapLine: (line) {
+                                      final target = line.timestamp -
+                                          Duration(
+                                            milliseconds: lyrics.offsetMs,
+                                          );
+                                      controller.seek(
+                                        target.isNegative
+                                            ? Duration.zero
+                                            : target,
+                                      );
+                                      _snapBackToActiveLine();
+                                    },
+                                  ),
+              ),
+            ],
+          );
+
     return BentoCard(
       label: isInstrumental ? 'Pure Audio • Instrumental' : 'Synced Lyrics',
       isActive:
           lyrics != null && lyrics.isSynced && !isInstrumental && state.isPlaying,
+      expandChild: widget.expandHeight,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -415,6 +555,30 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
               ),
             ),
           if (track != null) ...[
+            const SizedBox(width: 6),
+            Tooltip(
+              message: 'Fullscreen Immersive Lyrics',
+              child: InkWell(
+                onTap: () => FullscreenLyricsScreen.open(context),
+                borderRadius: BorderRadius.circular(7),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 7,
+                    vertical: 4,
+                  ),
+                  decoration: BoxDecoration(
+                    color: EvalColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: EvalColors.border),
+                  ),
+                  child: const Icon(
+                    Icons.open_in_full_rounded,
+                    size: 13,
+                    color: EvalColors.textSecondary,
+                  ),
+                ),
+              ),
+            ),
             const SizedBox(width: 6),
             PopupMenuButton<String>(
               tooltip: 'Optional AI Tools',
@@ -460,113 +624,9 @@ class _LyricsCardState extends ConsumerState<LyricsCard> {
           ],
         ],
       ),
-      child: SizedBox(
-        height: widget.maxHeight,
-        child: track == null
-            ? const _EmptyLyricsState(
-                icon: Icons.lyrics_outlined,
-                title: 'NO TRACK PLAYING',
-                subtitle:
-                    'Zero-key synced lyrics (LRCLIB + NetEase + Local .lrc). Instrumental tracks are hidden automatically.',
-              )
-            : Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _LyricsToolbar(
-                    isInstrumental: isInstrumental,
-                    isManualSearchOpen: _showManualSearch,
-                    isBusy: _isLoading || _isAiBusy,
-                    hasLyrics:
-                        lyrics != null && !lyrics.isEmpty && !isInstrumental,
-                    isSynced: lyrics?.isSynced ?? false,
-                    offsetMs: lyrics?.offsetMs ?? 0,
-                    onToggleSearch: () =>
-                        setState(() => _showManualSearch = !_showManualSearch),
-                    onRefresh: () => _loadLyrics(track, forceRefresh: true),
-                    onToggleInstrumental: () => _toggleInstrumental(track),
-                    onNudgeOffset: (delta) => _nudgeOffset(track, delta),
-                  ),
-                  if (_statusMessage != null) ...[
-                    const SizedBox(height: 8),
-                    Text(
-                      _statusMessage!,
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        color: EvalColors.hiResGold,
-                      ),
-                    ),
-                  ],
-                  const SizedBox(height: 10),
-                  Expanded(
-                    child: _showManualSearch
-                        ? _ManualSearchPanel(
-                            controller: _searchCtrl,
-                            isSearching: _isSearchingManual,
-                            results: _manualResults,
-                            onSearch: _runManualSearch,
-                            onSelect: (c) => _applyManualCandidate(track, c),
-                          )
-                        : (_isLoading || _isAiBusy)
-                            ? Center(
-                                child: Column(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: EvalColors.accent,
-                                    ),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      _isAiBusy
-                                          ? 'AI processing audio...'
-                                          : 'Searching LRCLIB & NetEase...',
-                                      style: const TextStyle(
-                                        color: EvalColors.textSecondary,
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                              )
-                            : isInstrumental
-                                ? _InstrumentalView(
-                                    trackTitle: track.title,
-                                    onOverrideSearch: () => setState(
-                                      () => _showManualSearch = true,
-                                    ),
-                                  )
-                                : (lyrics == null || lyrics.isEmpty)
-                                    ? const _EmptyLyricsState(
-                                        icon: Icons.lyrics_outlined,
-                                        title: 'NO LYRICS FOUND',
-                                        subtitle:
-                                            'Tap SEARCH to pick from LRCLIB & NetEase manually, or tap INST if this track has no vocals.',
-                                      )
-                                    : _SyncedLyricsScrollBody(
-                                        scrollController: _scrollController,
-                                        lyrics: lyrics,
-                                        lineKeys: _lineKeys,
-                                        activeIndex: activeIndex,
-                                        showTranslation: _showTranslation,
-                                        isUserScrolling: _isUserScrolling,
-                                        onUserScroll: _onUserInteractedWithScroll,
-                                        onSnapToCurrent: _snapBackToActiveLine,
-                                        onTapLine: (line) {
-                                          final target = line.timestamp -
-                                              Duration(
-                                                milliseconds: lyrics.offsetMs,
-                                              );
-                                          controller.seek(
-                                            target.isNegative
-                                                ? Duration.zero
-                                                : target,
-                                          );
-                                          _snapBackToActiveLine();
-                                        },
-                                      ),
-                  ),
-                ],
-              ),
-      ),
+      child: widget.expandHeight
+          ? bodyContent
+          : SizedBox(height: widget.maxHeight, child: bodyContent),
     );
   }
 }
@@ -578,6 +638,7 @@ class _SyncedLyricsScrollBody extends StatelessWidget {
     required this.lineKeys,
     required this.activeIndex,
     required this.showTranslation,
+    required this.fontScale,
     required this.isUserScrolling,
     required this.onUserScroll,
     required this.onSnapToCurrent,
@@ -589,6 +650,7 @@ class _SyncedLyricsScrollBody extends StatelessWidget {
   final List<GlobalKey> lineKeys;
   final int activeIndex;
   final bool showTranslation;
+  final double fontScale;
   final bool isUserScrolling;
   final VoidCallback onUserScroll;
   final VoidCallback onSnapToCurrent;
@@ -680,7 +742,8 @@ class _SyncedLyricsScrollBody extends StatelessWidget {
                                   AnimatedDefaultTextStyle(
                                     duration: const Duration(milliseconds: 200),
                                     style: TextStyle(
-                                      fontSize: isCurrent ? 17 : 14.5,
+                                      fontSize:
+                                          (isCurrent ? 17 : 14.5) * fontScale,
                                       fontWeight: isCurrent
                                           ? FontWeight.w700
                                           : FontWeight.w400,
@@ -696,7 +759,8 @@ class _SyncedLyricsScrollBody extends StatelessWidget {
                                     Text(
                                       translated,
                                       style: TextStyle(
-                                        fontSize: isCurrent ? 13 : 12,
+                                        fontSize:
+                                            (isCurrent ? 13 : 12) * fontScale,
                                         color: isCurrent
                                             ? EvalColors.hiResGold
                                             : EvalColors.textMuted,
@@ -760,6 +824,144 @@ class _SyncedLyricsScrollBody extends StatelessWidget {
             ),
           ),
       ],
+    );
+  }
+}
+
+class _LyricsTrackBar extends StatelessWidget {
+  const _LyricsTrackBar({
+    required this.track,
+    this.trackPositionLabel,
+    this.onPrevious,
+    this.onNext,
+    this.onOpenLibrary,
+  });
+
+  final AudioTrack track;
+  final String? trackPositionLabel;
+  final VoidCallback? onPrevious;
+  final VoidCallback? onNext;
+  final VoidCallback? onOpenLibrary;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: EvalColors.background,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: EvalColors.border),
+      ),
+      child: Row(
+        children: [
+          _MiniTrackNavBtn(
+            tooltip: 'Previous Track',
+            icon: Icons.skip_previous_rounded,
+            onTap: onPrevious,
+          ),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  track.title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                    color: EvalColors.textPrimary,
+                  ),
+                ),
+                Text(
+                  trackPositionLabel != null
+                      ? '${track.artist}  •  $trackPositionLabel'
+                      : track.artist,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 10.5,
+                    color: EvalColors.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 6),
+          _MiniTrackNavBtn(
+            tooltip: 'Next Track',
+            icon: Icons.skip_next_rounded,
+            onTap: onNext,
+          ),
+          if (onOpenLibrary != null) ...[
+            const SizedBox(width: 6),
+            Tooltip(
+              message: 'Jump back to Library list',
+              child: InkWell(
+                onTap: onOpenLibrary,
+                borderRadius: BorderRadius.circular(7),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: EvalColors.surfaceElevated,
+                    borderRadius: BorderRadius.circular(7),
+                    border: Border.all(color: EvalColors.border),
+                  ),
+                  child: Text(
+                    'LIST',
+                    style: EvalTheme.monoStyle(
+                      fontSize: 9,
+                      fontWeight: FontWeight.w700,
+                      color: EvalColors.textSecondary,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _MiniTrackNavBtn extends StatelessWidget {
+  const _MiniTrackNavBtn({
+    required this.tooltip,
+    required this.icon,
+    this.onTap,
+  });
+
+  final String tooltip;
+  final IconData icon;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(7),
+        child: Container(
+          padding: const EdgeInsets.all(4),
+          decoration: BoxDecoration(
+            color: EvalColors.surfaceElevated,
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(color: EvalColors.border),
+          ),
+          child: Icon(
+            icon,
+            size: 15,
+            color: onTap != null
+                ? EvalColors.textPrimary
+                : EvalColors.textMuted,
+          ),
+        ),
+      ),
     );
   }
 }

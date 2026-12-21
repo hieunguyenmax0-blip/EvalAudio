@@ -1,15 +1,18 @@
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/metadata/filename_cleaner.dart';
 import 'package:eval_audio/core/metadata/metadata_lookup_service.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:path/path.dart' as p;
 
-/// Tactile Dark Hardware dialog for 1-click Auto-Tag & Cover lookup (iTunes
-/// Search API) plus quick inline metadata editing.
+/// Tactile Dark Hardware dialog for changing cover art independently (from
+/// local image or catalog) and editing/auto-tagging track metadata.
 class QuickTagEditorDialog extends ConsumerStatefulWidget {
   const QuickTagEditorDialog({super.key, required this.track});
 
@@ -35,8 +38,10 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
   late final TextEditingController _genreCtrl;
 
   String? _selectedCoverPath;
+  bool _coverCleared = false;
   bool _writeToFile = true;
   bool _isSearching = false;
+  bool _isDownloadingCover = false;
   bool _isSaving = false;
   String? _statusMessage;
   List<MetadataSuggestion> _suggestions = const [];
@@ -65,6 +70,62 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
     _albumCtrl.dispose();
     _genreCtrl.dispose();
     super.dispose();
+  }
+
+  Future<void> _pickLocalCoverImage() async {
+    try {
+      final files = await FilePicker.pickFiles(
+        dialogTitle: 'Select Cover Art Image',
+        type: FileType.image,
+      );
+      if (files.isEmpty) return;
+      final sourcePath = files.first.path;
+      if (sourcePath == null || sourcePath.isEmpty) return;
+
+      final sourceFile = File(sourcePath);
+      if (!sourceFile.existsSync()) return;
+
+      var finalPath = sourcePath;
+      final repo = ref.read(libraryRepositoryProvider);
+      final cacheDir = await repo.getCoverCacheDirectory();
+      if (cacheDir != null) {
+        final bytes = await sourceFile.readAsBytes();
+        final hash = sha1.convert(bytes).toString();
+        final rawExt = p.extension(sourcePath).toLowerCase();
+        final ext = (rawExt == '.png' || rawExt == '.webp' || rawExt == '.jpg' || rawExt == '.jpeg')
+            ? rawExt
+            : '.jpg';
+        final dir = Directory(cacheDir);
+        if (!dir.existsSync()) {
+          dir.createSync(recursive: true);
+        }
+        final cachedFile = File(p.join(cacheDir, 'local_$hash$ext'));
+        if (!cachedFile.existsSync()) {
+          await cachedFile.writeAsBytes(bytes, flush: true);
+        }
+        finalPath = cachedFile.path;
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _selectedCoverPath = finalPath;
+        _coverCleared = false;
+        _statusMessage = 'Updated cover image only (title & tags preserved).';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _statusMessage = 'Could not load image: $e';
+      });
+    }
+  }
+
+  void _clearCoverImage() {
+    setState(() {
+      _selectedCoverPath = null;
+      _coverCleared = true;
+      _statusMessage = 'Cleared cover art (title & tags preserved).';
+    });
   }
 
   Future<void> _runAutoTagSearch() async {
@@ -96,7 +157,56 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
     }
   }
 
-  Future<void> _applySuggestion(MetadataSuggestion suggestion) async {
+  /// Downloads and applies ONLY the cover art from a catalog suggestion.
+  /// Never modifies Title, Artist, Album, or Genre fields.
+  Future<void> _applyCoverOnly(MetadataSuggestion suggestion) async {
+    final artworkUrl = suggestion.artworkUrl;
+    if (artworkUrl == null || artworkUrl.isEmpty) {
+      setState(() {
+        _statusMessage = 'Selected item has no cover image available.';
+      });
+      return;
+    }
+
+    setState(() {
+      _isDownloadingCover = true;
+      _statusMessage = 'Downloading 600x600 cover art...';
+    });
+
+    try {
+      final repo = ref.read(libraryRepositoryProvider);
+      final cacheDir = await repo.getCoverCacheDirectory();
+      final lookup = ref.read(metadataLookupProvider);
+      String? cachedPath;
+      if (cacheDir != null) {
+        cachedPath = await lookup.downloadCoverArt(artworkUrl, cacheDir);
+      }
+      if (!mounted) return;
+      setState(() {
+        _isDownloadingCover = false;
+        if (cachedPath != null) {
+          _selectedCoverPath = cachedPath;
+          _coverCleared = false;
+          _statusMessage =
+              'Updated cover art only (kept original title & tags)!';
+        } else {
+          _selectedCoverPath = artworkUrl;
+          _coverCleared = false;
+          _statusMessage =
+              'Updated cover art URL only (kept original title & tags)!';
+        }
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _isDownloadingCover = false;
+        _statusMessage = 'Failed to download cover art.';
+      });
+    }
+  }
+
+  /// Applies BOTH catalog metadata (Title/Artist/Album/Genre) AND cover art.
+  Future<void> _applyAllSuggestion(MetadataSuggestion suggestion) async {
     setState(() {
       _titleCtrl.text = suggestion.title;
       _artistCtrl.text = suggestion.artist;
@@ -108,24 +218,11 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
     });
 
     if (suggestion.artworkUrl != null) {
-      try {
-        final repo = ref.read(libraryRepositoryProvider);
-        final cacheDir = await repo.getCoverCacheDirectory();
-        if (cacheDir != null) {
-          final lookup = ref.read(metadataLookupProvider);
-          final cachedPath = await lookup.downloadCoverArt(
-            suggestion.artworkUrl!,
-            cacheDir,
-          );
-          if (mounted && cachedPath != null) {
-            setState(() {
-              _selectedCoverPath = cachedPath;
-              _statusMessage = 'Applied metadata + 600x600 Cover Art!';
-            });
-          }
-        }
-      } catch (_) {
-        // Keep metadata even if artwork download fails.
+      await _applyCoverOnly(suggestion);
+      if (mounted) {
+        setState(() {
+          _statusMessage = 'Applied full metadata + 600x600 Cover Art!';
+        });
       }
     }
   }
@@ -143,7 +240,8 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
           ? 'Single / Local'
           : _albumCtrl.text.trim(),
       genre: _genreCtrl.text.trim().isEmpty ? null : _genreCtrl.text.trim(),
-      coverArtPath: _selectedCoverPath,
+      coverArtPath: _coverCleared ? null : _selectedCoverPath,
+      clearCoverArt: _coverCleared,
     );
 
     final controller = ref.read(playerControllerProvider.notifier);
@@ -159,6 +257,8 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
         _selectedCoverPath!.isNotEmpty &&
         !_selectedCoverPath!.startsWith('http') &&
         File(_selectedCoverPath!).existsSync();
+    final hasRemoteCover = _selectedCoverPath != null &&
+        _selectedCoverPath!.startsWith('http');
 
     return Dialog(
       backgroundColor: EvalColors.surface,
@@ -167,7 +267,7 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
         side: const BorderSide(color: EvalColors.borderActive),
       ),
       child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 540, maxHeight: 650),
+        constraints: const BoxConstraints(maxWidth: 560, maxHeight: 680),
         child: Padding(
           padding: const EdgeInsets.all(20),
           child: SingleChildScrollView(
@@ -201,13 +301,13 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
                   ],
                 ),
                 const SizedBox(height: 14),
-                // Tier-2: Free 1-Click Auto-Tag Lookup
+                // Tier-2: Free 1-Click Auto-Tag & Cover Lookup
                 Row(
                   children: [
                     Expanded(
                       child: _DarkField(
                         controller: _searchCtrl,
-                        label: 'AUTO-TAG QUERY (FREE CATALOG)',
+                        label: 'SEARCH COVER / AUTO-TAG (FREE CATALOG)',
                         onSubmitted: (_) => _runAutoTagSearch(),
                       ),
                     ),
@@ -238,7 +338,7 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
                               )
                             : const Icon(Icons.search_rounded, size: 16),
                         label: Text(
-                          'AUTO-TAG',
+                          'SEARCH',
                           style: EvalTheme.monoStyle(
                             fontSize: 10.5,
                             fontWeight: FontWeight.w700,
@@ -262,7 +362,7 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
                 if (_suggestions.isNotEmpty) ...[
                   const SizedBox(height: 10),
                   Container(
-                    constraints: const BoxConstraints(maxHeight: 170),
+                    constraints: const BoxConstraints(maxHeight: 185),
                     decoration: BoxDecoration(
                       color: EvalColors.background,
                       borderRadius: BorderRadius.circular(12),
@@ -277,27 +377,36 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
                         final item = _suggestions[index];
                         return ListTile(
                           dense: true,
-                          leading: item.artworkUrl != null
-                              ? ClipRRect(
-                                  borderRadius: BorderRadius.circular(6),
-                                  child: Image.network(
-                                    item.artworkUrl!,
-                                    width: 36,
-                                    height: 36,
-                                    fit: BoxFit.cover,
-                                    errorBuilder: (_, _, _) => const Icon(
-                                      Icons.album_rounded,
-                                      size: 28,
-                                    ),
-                                  ),
-                                )
-                              : const Icon(Icons.album_rounded, size: 28),
+                          leading: Tooltip(
+                            message: 'Apply Cover Art Only (keep song title)',
+                            child: InkWell(
+                              onTap: _isDownloadingCover
+                                  ? null
+                                  : () => _applyCoverOnly(item),
+                              borderRadius: BorderRadius.circular(6),
+                              child: item.artworkUrl != null
+                                  ? ClipRRect(
+                                      borderRadius: BorderRadius.circular(6),
+                                      child: Image.network(
+                                        item.artworkUrl!,
+                                        width: 38,
+                                        height: 38,
+                                        fit: BoxFit.cover,
+                                        errorBuilder: (_, _, _) => const Icon(
+                                          Icons.album_rounded,
+                                          size: 28,
+                                        ),
+                                      ),
+                                    )
+                                  : const Icon(Icons.album_rounded, size: 28),
+                            ),
+                          ),
                           title: Text(
                             item.title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontSize: 13,
+                              fontSize: 12.5,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
@@ -306,19 +415,35 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
-                              fontSize: 11.5,
+                              fontSize: 11,
                               color: EvalColors.textSecondary,
                             ),
                           ),
-                          trailing: Text(
-                            'APPLY',
-                            style: EvalTheme.monoStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w700,
-                              color: EvalColors.accent,
-                            ),
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _SuggestionActionPill(
+                                label: 'COVER',
+                                tooltip: 'Change cover art ONLY (keep title)',
+                                color: EvalColors.hiResGold,
+                                onTap: _isDownloadingCover
+                                    ? null
+                                    : () => _applyCoverOnly(item),
+                              ),
+                              const SizedBox(width: 6),
+                              _SuggestionActionPill(
+                                label: 'ALL',
+                                tooltip: 'Apply title, artist, album + cover',
+                                color: EvalColors.accent,
+                                onTap: _isDownloadingCover
+                                    ? null
+                                    : () => _applyAllSuggestion(item),
+                              ),
+                            ],
                           ),
-                          onTap: () => _applySuggestion(item),
+                          onTap: _isDownloadingCover
+                              ? null
+                              : () => _applyCoverOnly(item),
                         );
                       },
                     ),
@@ -328,25 +453,94 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Container(
-                      width: 84,
-                      height: 84,
-                      decoration: BoxDecoration(
-                        color: EvalColors.background,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: EvalColors.border),
-                      ),
-                      clipBehavior: Clip.antiAlias,
-                      child: hasLocalCover
-                          ? Image.file(
-                              File(_selectedCoverPath!),
-                              fit: BoxFit.cover,
-                            )
-                          : const Icon(
-                              Icons.album_outlined,
-                              size: 36,
-                              color: EvalColors.textMuted,
+                    Column(
+                      children: [
+                        Tooltip(
+                          message:
+                              'Pick local cover image (keeps title & tags unchanged)',
+                          child: InkWell(
+                            onTap: _pickLocalCoverImage,
+                            borderRadius: BorderRadius.circular(12),
+                            child: Container(
+                              width: 88,
+                              height: 88,
+                              decoration: BoxDecoration(
+                                color: EvalColors.background,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: EvalColors.borderActive,
+                                ),
+                              ),
+                              clipBehavior: Clip.antiAlias,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  if (hasLocalCover)
+                                    Image.file(
+                                      File(_selectedCoverPath!),
+                                      fit: BoxFit.cover,
+                                    )
+                                  else if (hasRemoteCover)
+                                    Image.network(
+                                      _selectedCoverPath!,
+                                      fit: BoxFit.cover,
+                                      errorBuilder: (_, _, _) => const Icon(
+                                        Icons.album_outlined,
+                                        size: 36,
+                                        color: EvalColors.textMuted,
+                                      ),
+                                    )
+                                  else
+                                    const Icon(
+                                      Icons.album_outlined,
+                                      size: 36,
+                                      color: EvalColors.textMuted,
+                                    ),
+                                  Align(
+                                    alignment: Alignment.bottomCenter,
+                                    child: Container(
+                                      width: double.infinity,
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 3,
+                                      ),
+                                      color: Colors.black.withAlpha(165),
+                                      child: Text(
+                                        'PICK IMAGE',
+                                        textAlign: TextAlign.center,
+                                        style: EvalTheme.monoStyle(
+                                          fontSize: 8.5,
+                                          fontWeight: FontWeight.w700,
+                                          color: Colors.white,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
+                          ),
+                        ),
+                        if (hasLocalCover || hasRemoteCover) ...[
+                          const SizedBox(height: 6),
+                          InkWell(
+                            onTap: _clearCoverImage,
+                            borderRadius: BorderRadius.circular(6),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              child: Text(
+                                'REMOVE COVER',
+                                style: EvalTheme.monoStyle(
+                                  fontSize: 8.5,
+                                  color: EvalColors.textSecondary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                     const SizedBox(width: 14),
                     Expanded(
@@ -417,6 +611,47 @@ class _QuickTagEditorDialogState extends ConsumerState<QuickTagEditorDialog> {
                   ],
                 ),
               ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SuggestionActionPill extends StatelessWidget {
+  const _SuggestionActionPill({
+    required this.label,
+    required this.tooltip,
+    required this.color,
+    required this.onTap,
+  });
+
+  final String label;
+  final String tooltip;
+  final Color color;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(7),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+          decoration: BoxDecoration(
+            color: color.withAlpha(28),
+            borderRadius: BorderRadius.circular(7),
+            border: Border.all(color: color.withAlpha(155)),
+          ),
+          child: Text(
+            label,
+            style: EvalTheme.monoStyle(
+              fontSize: 9.5,
+              fontWeight: FontWeight.w700,
+              color: color,
             ),
           ),
         ),

@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:eval_audio/core/audio/audio_engine.dart';
+import 'package:eval_audio/core/audio/media_kit_audio_engine.dart';
 import 'package:eval_audio/core/audio/smart_shuffle.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
@@ -11,14 +13,25 @@ import 'package:eval_audio/core/lyrics/instrumental_detector.dart';
 import 'package:eval_audio/core/lyrics/lrc_parser.dart';
 import 'package:eval_audio/core/lyrics/netease_lyrics_provider.dart';
 import 'package:eval_audio/core/metadata/filename_cleaner.dart';
+import 'package:eval_audio/core/metadata/metadata_lookup_service.dart';
+import 'package:eval_audio/core/platform/android_media_bridge.dart';
+import 'package:eval_audio/core/platform/platform_capabilities.dart';
 import 'package:eval_audio/core/splitter/ffmpeg_splitter_service.dart';
 import 'package:eval_audio/core/splitter/timestamp_parser.dart';
+import 'package:eval_audio/core/sync/lan_sync_client.dart';
+import 'package:eval_audio/core/sync/lan_sync_server.dart';
+import 'package:eval_audio/core/sync/sync_models.dart';
+import 'package:eval_audio/features/lyrics/fullscreen_lyrics_screen.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
+import 'package:eval_audio/features/player/widgets/tag_editor_dialog.dart';
+import 'package:eval_audio/features/settings/settings_models.dart';
 import 'package:eval_audio/main.dart';
+import 'package:eval_audio/ui/theme/cover_color_extractor.dart';
 import 'package:eval_audio/ui/widgets/dot_matrix_display.dart';
 import 'package:eval_audio/ui/widgets/dot_matrix_waveform.dart';
 import 'package:eval_audio/ui/widgets/nothing_hardware_slider.dart';
+import 'package:eval_audio/ui/widgets/vinyl_sleeve_disc.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -33,8 +46,15 @@ class FakeAudioEngine implements AudioEngineService {
   final _indexController = StreamController<int>.broadcast();
   final _specsController = StreamController<AudioTechSpecs>.broadcast();
   final _errorController = StreamController<String>.broadcast();
+  final _devicesController =
+      StreamController<List<EvalAudioDevice>>.broadcast();
 
   List<AudioTrack> queue = const [];
+  List<EvalAudioDevice> devices = const [
+    EvalAudioDevice.auto,
+    EvalAudioDevice(name: 'wasapi/dac', description: 'FiiO K7 USB DAC'),
+  ];
+  EvalAudioDevice selectedDevice = EvalAudioDevice.auto;
   int currentIndex = 0;
   bool isPlaying = false;
   double volume = 0.85;
@@ -42,6 +62,10 @@ class FakeAudioEngine implements AudioEngineService {
   EvalLoopMode loopMode = EvalLoopMode.off;
   EvalReplayGainMode replayGainMode = EvalReplayGainMode.off;
   bool exclusiveAudio = false;
+  bool gaplessPlayback = true;
+  bool monoAudio = false;
+  bool eqEnabled = false;
+  List<double> eqBandsDb = const [0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
   int crossfadeSeconds = 0;
   int replaceQueueCalls = 0;
 
@@ -70,6 +94,13 @@ class FakeAudioEngine implements AudioEngineService {
 
   @override
   Stream<String> get errorStream => _errorController.stream;
+
+  @override
+  Stream<List<EvalAudioDevice>> get audioDevicesStream =>
+      _devicesController.stream;
+
+  @override
+  List<EvalAudioDevice> get currentAudioDevices => devices;
 
   @override
   Future<void> setQueue(List<AudioTrack> tracks, {int initialIndex = 0}) async {
@@ -168,6 +199,11 @@ class FakeAudioEngine implements AudioEngineService {
   }
 
   @override
+  Future<void> setAudioDevice(EvalAudioDevice device) async {
+    selectedDevice = device;
+  }
+
+  @override
   Future<void> setReplayGainMode(EvalReplayGainMode mode) async {
     replayGainMode = mode;
   }
@@ -175,6 +211,25 @@ class FakeAudioEngine implements AudioEngineService {
   @override
   Future<void> setExclusiveAudio(bool enabled) async {
     exclusiveAudio = enabled;
+  }
+
+  @override
+  Future<void> setGaplessPlayback(bool enabled) async {
+    gaplessPlayback = enabled;
+  }
+
+  @override
+  Future<void> setMonoAudio(bool enabled) async {
+    monoAudio = enabled;
+  }
+
+  @override
+  Future<void> setEqualizer({
+    required bool enabled,
+    required List<double> bandsDb,
+  }) async {
+    eqEnabled = enabled;
+    eqBandsDb = List<double>.unmodifiable(bandsDb);
   }
 
   @override
@@ -192,6 +247,7 @@ class FakeAudioEngine implements AudioEngineService {
     await _indexController.close();
     await _specsController.close();
     await _errorController.close();
+    await _devicesController.close();
   }
 }
 
@@ -983,6 +1039,1002 @@ void main() {
     await tester.pumpAndSettle();
     expect(fakeEngine.volume, closeTo(0.85, 0.01));
   });
+
+  testWidgets(
+      'Android Mobile Skin hides Windows-only controls & renders cleanly at 390px',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+          platformCapabilitiesProvider.overrideWithValue(
+            const PlatformCapabilities.androidMobile(),
+          ),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Android Mobile shows LIBRARY & LYRICS, hides desktop-only SPLIT & WASAPI.
+    expect(find.text('LIBRARY'), findsOneWidget);
+    expect(find.text('LYRICS'), findsOneWidget);
+    expect(find.text('SPLIT'), findsNothing);
+    expect(find.textContaining('WASAPI'), findsNothing);
+    expect(find.text('BG AUDIO: ON'), findsOneWidget);
+  });
+
+  test('Android MediaSession bridge syncs playback & handles lockscreen/ducking',
+      () async {
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+    final bridge = NoopPlatformMediaBridge();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+        platformMediaBridgeProvider.overrideWithValue(bridge),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final controller = container.read(playerControllerProvider.notifier);
+    final tracks = [
+      AudioTrack.fromFilePath(r'C:\Music\Artist A - Track One.flac'),
+      AudioTrack.fromFilePath(r'C:\Music\Artist B - Track Two.flac'),
+    ];
+    await controller.loadTracks(tracks);
+    await Future<void>.delayed(Duration.zero);
+
+    expect(bridge.updates, isNotEmpty);
+    expect(bridge.updates.last['title'], 'Track One');
+
+    // Simulate Bluetooth / Lock Screen Pause, Seek, Ducking & Stop.
+    bridge.emitAction(const NativeMediaAction(NativeMediaActionType.pause));
+    await Future<void>.delayed(Duration.zero);
+    expect(container.read(playerControllerProvider).isPlaying, isFalse);
+
+    bridge.emitAction(
+      const NativeMediaAction(
+        NativeMediaActionType.seek,
+        seekPosition: Duration(seconds: 42),
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(container.read(playerControllerProvider).position, const Duration(seconds: 42));
+
+    // Audio Focus duck lowers engine volume temporarily and restores cleanly.
+    final originalVol = fakeEngine.volume;
+    bridge.emitAction(
+      const NativeMediaAction(NativeMediaActionType.duck, ducking: true),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(fakeEngine.volume, lessThan(originalVol));
+
+    bridge.emitAction(
+      const NativeMediaAction(NativeMediaActionType.duck, ducking: false),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(fakeEngine.volume, closeTo(originalVol, 0.01));
+
+    bridge.emitAction(const NativeMediaAction(NativeMediaActionType.stop));
+    await Future<void>.delayed(Duration.zero);
+    expect(bridge.stopCalls, greaterThanOrEqualTo(1));
+  });
+
+  testWidgets(
+      'QuickTagEditorDialog COVER action updates cover art without changing title',
+      (WidgetTester tester) async {
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+    final fakeLookup = _FakeMetadataLookup();
+    final originalTrack = AudioTrack.fromFilePath(
+      r'C:\Music\My Custom Artist - My Custom Title.flac',
+    );
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+          metadataLookupProvider.overrideWithValue(fakeLookup),
+        ],
+        child: MaterialApp(
+          home: Scaffold(
+            body: QuickTagEditorDialog(track: originalTrack),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Run catalog search.
+    await tester.tap(find.text('SEARCH'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('COVER'), findsOneWidget);
+    expect(find.text('ALL'), findsOneWidget);
+
+    // Tap COVER -> must NOT overwrite the song's title or artist!
+    await tester.tap(find.text('COVER'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('My Custom Title'), findsOneWidget);
+    expect(find.text('My Custom Artist'), findsOneWidget);
+    expect(find.textContaining('kept original title'), findsOneWidget);
+  });
+
+  test(
+      'LAN Sync end-to-end: PIN auth, raw video block, lossless pull, lyrics & UTC LWW',
+      () async {
+    // Allow real loopback 127.0.0.1 HTTP traffic inside Flutter test runner.
+    final prevOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = prevOverrides);
+
+    final tempRoot = await Directory.systemTemp.createTemp('eval_lan_sync_');
+    addTearDown(() async {
+      if (tempRoot.existsSync()) {
+        await tempRoot.delete(recursive: true);
+      }
+    });
+
+    final hostAudioFile = File(p.join(tempRoot.path, '01 - Aqua.flac'));
+    final audioBytes = List<int>.generate(2048, (i) => i % 251);
+    await hostAudioFile.writeAsBytes(audioBytes, flush: true);
+
+    final hostCoverFile = File(p.join(tempRoot.path, 'cover.jpg'));
+    await hostCoverFile.writeAsBytes([0xFF, 0xD8, 0xFF, 0xE0, 1, 2, 3], flush: true);
+
+    final hostVideoFile = File(p.join(tempRoot.path, 'raw_concert.mp4'));
+    await hostVideoFile.writeAsBytes([0, 0, 0, 24, 102, 116, 121, 112], flush: true);
+
+    final hostRepo = SqliteLibraryRepository.inMemory();
+    final clientSyncDir = Directory(p.join(tempRoot.path, 'client_synced'));
+    final clientCoverDir = Directory(p.join(tempRoot.path, 'client_covers'));
+    final clientRepo = SqliteLibraryRepository.inMemory(
+      syncedAudioDir: clientSyncDir.path,
+      coverCacheDir: clientCoverDir.path,
+    );
+    addTearDown(() async {
+      await hostRepo.dispose();
+      await clientRepo.dispose();
+    });
+
+    const t1 = 1700000001000;
+    final hostTrack = AudioTrack(
+      id: p.normalize(hostAudioFile.path),
+      path: p.normalize(hostAudioFile.path),
+      title: 'Aqua',
+      artist: 'Ryuichi Sakamoto',
+      album: 'Playing the Piano',
+      extension: 'FLAC',
+      duration: const Duration(minutes: 4, seconds: 20),
+      coverArtPath: hostCoverFile.path,
+      genre: 'Classical',
+      isFavorite: false,
+      updatedAtMs: t1,
+    );
+    final blockedVideoTrack = AudioTrack(
+      id: p.normalize(hostVideoFile.path),
+      path: p.normalize(hostVideoFile.path),
+      title: 'Raw Concert Video',
+      artist: 'Live',
+      album: 'Downloads',
+      extension: 'MP4',
+      updatedAtMs: t1,
+    );
+    await hostRepo.upsertTracks([hostTrack, blockedVideoTrack]);
+    await hostRepo.saveCachedLyrics(
+      trackId: hostTrack.id,
+      rawLrc: '[00:05.00] Gentle piano notes',
+      sourceLabel: 'LRCLIB SYNCED',
+      isSynced: true,
+      offsetMs: 500,
+      translatedLrc: '[00:05.00] Giai điệu dương cầm dịu nhẹ',
+      updatedAtMs: t1,
+    );
+    await hostRepo.setSetting(kResumeTrackKeySetting, '01 - aqua.flac');
+    await hostRepo.setSetting(kResumePositionMsSetting, '45000');
+    await hostRepo.setSetting(kResumeUpdatedAtMsSetting, t1.toString());
+
+    final server = LanSyncServer(repository: hostRepo);
+    final client = LanSyncClient();
+    addTearDown(() async {
+      await server.stop();
+      client.dispose();
+    });
+
+    final hostInfo = await server.start(
+      port: 0,
+      customPin: '654321',
+      bindAddress: InternetAddress.loopbackIPv4,
+    );
+    final parsedTarget = LanSyncPairingTarget.tryParse(hostInfo.pairingUri);
+    expect(parsedTarget, isNotNull);
+    expect(parsedTarget!.pin, '654321');
+
+    // Wrong PIN must be rejected with 401 -> FormatException.
+    await expectLater(
+      client.pingHost(
+        LanSyncPairingTarget(
+          host: '127.0.0.1',
+          port: hostInfo.port,
+          pin: '000000',
+        ),
+      ),
+      throwsA(isA<FormatException>()),
+    );
+
+    // Valid Ping reports only transferable audio track (not the blocked .mp4).
+    final ping = await client.pingHost(parsedTarget);
+    expect(ping.trackCount, 1);
+    expect(ping.lyricsCount, 1);
+
+    // Run 1: Pull lossless FLAC + cover + synced lyrics + resume state.
+    final summary1 = await client.syncWithHost(
+      target: parsedTarget,
+      repository: clientRepo,
+      downloadAudioFiles: true,
+    );
+    expect(summary1.audioFilesDownloaded, 1);
+    expect(summary1.coversDownloaded, 1);
+    expect(summary1.lyricsSynced, 1);
+    expect(summary1.blockedVideoCount, 1);
+    expect(summary1.resumeApplied, isTrue);
+
+    final clientTracks = await clientRepo.getAllTracks();
+    expect(clientTracks.length, 1);
+    expect(clientTracks.first.title, 'Aqua');
+    expect(File(clientTracks.first.path).readAsBytesSync(), audioBytes);
+
+    final clientLyric = await clientRepo.getCachedLyrics(clientTracks.first.id);
+    expect(clientLyric?.offsetMs, 500);
+    expect(clientLyric?.translatedLrc, contains('dương cầm'));
+
+    // Run 2 (2-Way UTC LWW): Client edits title & favorites track with newer UTC timestamp.
+    const t2 = 1700000099000;
+    await clientRepo.upsertTracks([
+      clientTracks.first.copyWith(
+        title: 'Aqua (Remastered)',
+        isFavorite: true,
+        updatedAtMs: t2,
+      ),
+    ]);
+
+    final summary2 = await client.syncWithHost(
+      target: parsedTarget,
+      repository: clientRepo,
+      downloadAudioFiles: true,
+    );
+    expect(summary2.audioFilesDownloaded, 0); // deduplicated!
+    expect(summary2.metadataPushedToHost, 1);
+
+    final updatedHostTracks = await hostRepo.getAllTracks();
+    final hostAqua =
+        updatedHostTracks.firstWhere((t) => t.id == hostTrack.id);
+    expect(hostAqua.title, 'Aqua (Remastered)');
+    expect(hostAqua.isFavorite, isTrue);
+  });
+
+  testWidgets(
+      'SYNC tab renders cleanly on Android Mobile (390px) without overflow',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+          platformCapabilitiesProvider.overrideWithValue(
+            const PlatformCapabilities.androidMobile(),
+          ),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('SYNC'), findsOneWidget);
+    await tester.ensureVisible(find.text('SYNC'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('SYNC'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('LAN SYNC • WI-FI P2P'), findsOneWidget);
+    expect(find.text('SYNC NOW (2-WAY)'), findsOneWidget);
+  });
+
+  testWidgets(
+      'VinylSleeveDisc renders cover on sleeve + disc and slides half-open on play',
+      (WidgetTester tester) async {
+    final tempDir = Directory.systemTemp.createTempSync('eval_vinyl_');
+    addTearDown(() {
+      if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+    });
+    // Minimal 1x1 valid PNG bytes so Image.file renders cleanly in widget tests.
+    final pngFile = File(p.join(tempDir.path, 'cover.png'));
+    pngFile.writeAsBytesSync(const [
+      0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+      0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+      0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+      0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+      0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+      0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ]);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: VinylSleeveDisc(
+              isPlaying: false,
+              coverPath: pngFile.path,
+              badge: 'FLAC',
+              isLossless: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Both the Album Sleeve AND the Vinyl Disc center label display the cover!
+    expect(find.byType(Image), findsNWidgets(2));
+    final pausedRect = tester.getRect(find.byType(Transform).first);
+
+    // Switch to playing -> disc smoothly slides half-open to the right!
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: VinylSleeveDisc(
+              isPlaying: true,
+              coverPath: pngFile.path,
+              badge: 'FLAC',
+              isLossless: true,
+              playbackRate: 1.5,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 600));
+
+    final playingRect = tester.getRect(find.byType(Transform).first);
+    expect(playingRect.left, greaterThan(pausedRect.left + 25));
+  });
+
+  test('Albums, Artists, Sort, Play Next, Queue Reorder, and Playlists work',
+      () async {
+    final fakeEngine = FakeAudioEngine();
+    final repo = SqliteLibraryRepository.inMemory();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final controller = container.read(playerControllerProvider.notifier);
+    final tracks = [
+      const AudioTrack(
+        id: 't1',
+        path: r'C:\Music\Chopin\01.flac',
+        title: 'Zeta Waltz',
+        artist: 'Chopin',
+        album: 'Nocturnes',
+        extension: 'FLAC',
+        trackNumber: 2,
+      ),
+      const AudioTrack(
+        id: 't2',
+        path: r'C:\Music\Chopin\02.flac',
+        title: 'Alpha Prelude',
+        artist: 'Chopin',
+        album: 'Nocturnes',
+        extension: 'FLAC',
+        trackNumber: 1,
+      ),
+      const AudioTrack(
+        id: 't3',
+        path: r'C:\Music\Sakamoto\01.mp3',
+        title: 'Merry Christmas',
+        artist: 'Ryuichi Sakamoto',
+        album: 'BTTB',
+        extension: 'MP3',
+        trackNumber: 1,
+      ),
+    ];
+    await controller.loadTracks(tracks);
+
+    final state = container.read(playerControllerProvider);
+    expect(state.albums.length, 2);
+    expect(state.artists.length, 2);
+    final nocturnes = state.albums.firstWhere((a) => a.name == 'Nocturnes');
+    expect(nocturnes.tracks.first.title, 'Alpha Prelude'); // track 1 before 2
+
+    // Sort by Title A-Z
+    controller.setSortMode(LibrarySortMode.titleAsc);
+    expect(
+      container.read(playerControllerProvider).filteredLibraryTracks.first.title,
+      'Alpha Prelude',
+    );
+
+    // Play Next inserts track right after current (index 0 -> index 1)
+    await controller.playNext(tracks[2]);
+    expect(container.read(playerControllerProvider).queue[1].id, 't3');
+
+    // Reorder queue cleanly
+    await controller.reorderQueue(1, 3);
+    expect(container.read(playerControllerProvider).queue.last.id, 't3');
+
+    // Custom Playlist create + add track + remove track
+    final pl = await controller.createPlaylist('Late Night');
+    await controller.addTrackToPlaylist(pl.id, 't1');
+    final sWithPl = container.read(playerControllerProvider);
+    expect(sWithPl.playlists.length, 1);
+    expect(sWithPl.resolvePlaylistTracks(sWithPl.playlists.first).length, 1);
+
+    await controller.removeTrackFromLibrary('t3');
+    expect(container.read(playerControllerProvider).libraryTracks.length, 2);
+  });
+
+  testWidgets(
+      'Adaptive Sidebar opens Albums Grid, Artists, Playlists & shows Mini-Player',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+    await repo.upsertTracks(const [
+      AudioTrack(
+        id: 'a1',
+        path: r'C:\Music\AlbumA\01.flac',
+        title: 'Energy Flow',
+        artist: 'Ryuichi Sakamoto',
+        album: 'BTTB',
+        extension: 'FLAC',
+      ),
+    ]);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Navigate to ALBUMS via Desktop Left Sidebar
+    await tester.tap(find.text('ALBUMS'));
+    await tester.pumpAndSettle();
+    expect(find.text('ALBUMS (1)'), findsOneWidget);
+    expect(find.text('BTTB'), findsOneWidget);
+
+    // Navigate to ARTISTS
+    await tester.tap(find.text('ARTISTS'));
+    await tester.pumpAndSettle();
+    expect(find.text('ARTISTS (1)'), findsOneWidget);
+    expect(find.text('Ryuichi Sakamoto'), findsOneWidget);
+
+    // Navigate to PLAYLISTS
+    await tester.tap(find.text('PLAYLISTS'));
+    await tester.pumpAndSettle();
+    expect(find.text('NEW PLAYLIST'), findsOneWidget);
+    expect(find.text('Favorites'), findsOneWidget);
+  });
+
+  test(
+      'Album editing: assign songs to Album, rename Album & remove without altering titles',
+      () async {
+    final fakeEngine = FakeAudioEngine();
+    final repo = SqliteLibraryRepository.inMemory();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final controller = container.read(playerControllerProvider.notifier);
+    await controller.loadTracks(const [
+      AudioTrack(
+        id: 's1',
+        path: r'C:\Music\01.flac',
+        title: 'Song Alpha',
+        artist: 'Artist One',
+        album: 'Single / Local',
+        extension: 'FLAC',
+      ),
+      AudioTrack(
+        id: 's2',
+        path: r'C:\Music\02.flac',
+        title: 'Song Beta',
+        artist: 'Artist One',
+        album: 'Downloads',
+        extension: 'FLAC',
+      ),
+    ]);
+
+    // Group both songs into a new Album "Midnight Sessions".
+    await controller.assignTracksToAlbum(
+      trackIds: const ['s1', 's2'],
+      albumName: 'Midnight Sessions',
+    );
+    var state = container.read(playerControllerProvider);
+    expect(state.albums.length, 1);
+    expect(state.albums.first.name, 'Midnight Sessions');
+    expect(state.albums.first.tracks.length, 2);
+    // Song titles must remain 100% untouched.
+    expect(state.libraryTracks.map((t) => t.title), containsAll(['Song Alpha', 'Song Beta']));
+
+    // Rename Album & apply cover across all tracks.
+    await controller.updateAlbumDetails(
+      album: state.albums.first,
+      newAlbumName: 'Midnight Deluxe',
+      newCoverArtPath: r'C:\Covers\deluxe.jpg',
+      coverChanged: true,
+    );
+    state = container.read(playerControllerProvider);
+    expect(state.albums.first.name, 'Midnight Deluxe');
+    expect(state.albums.first.coverArtPath, r'C:\Covers\deluxe.jpg');
+    expect(state.libraryTracks.every((t) => t.album == 'Midnight Deluxe'), isTrue);
+
+    // Remove Song Beta from Album -> moves back to Single / Local (not deleted!).
+    final songBeta = state.libraryTracks.firstWhere((t) => t.id == 's2');
+    await controller.removeTrackFromAlbum(songBeta);
+    state = container.read(playerControllerProvider);
+    expect(state.libraryTracks.length, 2);
+    expect(
+      state.libraryTracks.firstWhere((t) => t.id == 's2').album,
+      'Single / Local',
+    );
+  });
+
+  test(
+      'Path normalization strips Win32 \\\\?\\ prefix and search supports Vietnamese + multi-word',
+      () {
+    final cleaned = AudioTrack.normalizeLocalPath(
+      r'\\?\C:\Users\hieu nguyen\Downloads\Golden Hour.flac',
+    );
+    expect(cleaned, r'C:\Users\hieu nguyen\Downloads\Golden Hour.flac');
+    expect(cleaned.startsWith(r'\\?\'), isFalse);
+
+    final trackFromWin32 = AudioTrack.fromFilePath(
+      r'\\?\C:\Users\hieu nguyen\Downloads\Golden Hour.flac',
+    );
+    expect(trackFromWin32.path, r'C:\Users\hieu nguyen\Downloads\Golden Hour.flac');
+    expect(trackFromWin32.matchesQuery('golden hour'), isTrue);
+    expect(trackFromWin32.matchesQuery('golden flac'), isTrue);
+
+    final vietTrack = const AudioTrack(
+      id: 'vn1',
+      path: r'C:\Music\Trịnh Công Sơn - Người Ấy.flac',
+      title: 'Người Ấy Đã Xa',
+      artist: 'Trịnh Công Sơn',
+      album: 'Tuyển Tập Nhạc Trịnh',
+      extension: 'FLAC',
+    );
+    expect(vietTrack.matchesQuery('nguoi ay'), isTrue);
+    expect(vietTrack.matchesQuery('trinh xa'), isTrue);
+    expect(vietTrack.matchesQuery('chopin'), isFalse);
+  });
+
+  testWidgets('Clear Library button asks confirmation instead of wiping instantly',
+      (WidgetTester tester) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+    await repo.upsertTracks(const [
+      AudioTrack(
+        id: 'keep1',
+        path: r'C:\Music\Golden Hour.flac',
+        title: 'Golden Hour',
+        artist: 'JVKE',
+        album: 'Singles',
+        extension: 'FLAC',
+      ),
+    ]);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('Golden Hour'), findsOneWidget);
+
+    // Tap the trash icon -> must open CLEAR LIBRARY? confirmation, NOT delete!
+    await tester.tap(find.byTooltip('Clear saved library'));
+    await tester.pumpAndSettle();
+    expect(find.text('CLEAR LIBRARY?'), findsOneWidget);
+
+    // Cancel keeps the track safely intact!
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(find.text('Golden Hour'), findsOneWidget);
+  });
+
+  test(
+      'CoverColorExtractor extracts vibrant primary/secondary hues and Ambient Glow toggle persists',
+      () async {
+    // 16 pixels: 10 vibrant electric blue + 6 warm amber -> primary blue, secondary warm
+    final bytes = Uint8List(16 * 4);
+    for (var i = 0; i < 10; i++) {
+      bytes[i * 4] = 28;
+      bytes[i * 4 + 1] = 140;
+      bytes[i * 4 + 2] = 245;
+      bytes[i * 4 + 3] = 255;
+    }
+    for (var i = 10; i < 16; i++) {
+      bytes[i * 4] = 245;
+      bytes[i * 4 + 1] = 155;
+      bytes[i * 4 + 2] = 28;
+      bytes[i * 4 + 3] = 255;
+    }
+
+    final palette = CoverColorExtractor.extractFromRgbaBytes(
+      bytes,
+      isLossless: false,
+    );
+    expect(palette, isNot(AmbientPalette.fallbackRed));
+    final primaryHue = HSLColor.fromColor(palette.primary).hue;
+    final secondaryHue = HSLColor.fromColor(palette.secondary).hue;
+    expect(primaryHue, inInclusiveRange(180, 240));
+    expect(secondaryHue, inInclusiveRange(15, 65));
+
+    // Pure black pixels fall back cleanly to Nothing OS / Hi-Res signature palette.
+    final blackBytes = Uint8List(16 * 4);
+    for (var i = 0; i < 16; i++) {
+      blackBytes[i * 4 + 3] = 255;
+    }
+    final fallback = CoverColorExtractor.extractFromRgbaBytes(
+      blackBytes,
+      isLossless: true,
+    );
+    expect(fallback, AmbientPalette.fallbackGold);
+
+    // Ambient Glow toggle persists to SQLite settings.
+    final fakeEngine = FakeAudioEngine();
+    final repo = SqliteLibraryRepository.inMemory();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final controller = container.read(playerControllerProvider.notifier);
+    expect(container.read(playerControllerProvider).ambientGlowEnabled, isTrue);
+    await controller.toggleAmbientGlow();
+    expect(
+      container.read(playerControllerProvider).ambientGlowEnabled,
+      isFalse,
+    );
+    expect(await repo.getSetting('ambient_glow_enabled'), 'false');
+  });
+
+  testWidgets(
+      'Fullscreen Immersive Lyrics opens cleanly on Desktop (1280px) & Mobile (390px) with Ambient Glow toggle',
+      (WidgetTester tester) async {
+    const track = AudioTrack(
+      id: 'fs_1',
+      path: r'C:\Music\Golden Hour.flac',
+      title: 'Golden Hour',
+      artist: 'JVKE',
+      album: 'This Is What ____ Feels Like',
+      extension: 'FLAC',
+    );
+    final repo = InMemoryLibraryRepository();
+    await repo.upsertTracks(const [track]);
+    await repo.saveCachedLyrics(
+      trackId: 'fs_1',
+      sourceLabel: 'LRCLIB',
+      isSynced: true,
+      isInstrumental: false,
+      rawLrc:
+          '[00:00.00]It was just two lovers\n[00:04.50]Sittin\' in the car, listening to Blonde',
+      updatedAtMs: 1700000000000,
+    );
+
+    // Desktop pass (1280x800)
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final fakeEngine = FakeAudioEngine();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Verify Ambient Glow sidebar toggle works on Desktop
+    expect(find.text('AMBIENT: ON'), findsOneWidget);
+    await tester.tap(find.text('AMBIENT: ON'));
+    await tester.pumpAndSettle();
+    expect(find.text('AMBIENT: OFF'), findsOneWidget);
+    await tester.tap(find.text('AMBIENT: OFF'));
+    await tester.pumpAndSettle();
+
+    // Start playing "Golden Hour" so currentTrack is active
+    await tester.tap(find.text('Golden Hour').first);
+    await tester.pump(const Duration(milliseconds: 400));
+
+    // Open Fullscreen Immersive Lyrics from Now Playing card
+    await tester.tap(find.byTooltip('Fullscreen Immersive Lyrics').first);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.byType(FullscreenLyricsScreen), findsOneWidget);
+    expect(find.text('IMMERSIVE LYRICS'), findsOneWidget);
+    expect(find.text('It was just two lovers'), findsOneWidget);
+    expect(find.text('GLOW'), findsOneWidget);
+
+    // Toggle GLOW -> FLAT inside Fullscreen Lyrics
+    await tester.tap(find.text('GLOW'));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(find.text('FLAT'), findsOneWidget);
+
+    // Close Fullscreen Lyrics
+    await tester.tap(find.text('EXIT (ESC)'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(find.byType(FullscreenLyricsScreen), findsNothing);
+
+    // Mobile pass (390x844) — verify zero layout overflow
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pump(const Duration(milliseconds: 300));
+    await tester.tap(find.byTooltip('Fullscreen Immersive Lyrics').first);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.byType(FullscreenLyricsScreen), findsOneWidget);
+    expect(find.text('IMMERSIVE LYRICS'), findsOneWidget);
+    expect(find.text('It was just two lovers'), findsOneWidget);
+  });
+
+  test(
+      'Settings DSP (10-band EQ af graph, Mono, Gapless, Device, Sleep) & JSON Backup round-trip work',
+      () async {
+    // 1. Verify deterministic libmpv EQ filter graph output.
+    expect(
+      MediaKitAudioEngine.buildEqualizerAfGraph(
+        enabled: false,
+        bandsDb: const [5, 4, 0, 0, 0, 0, 0, 0, 0, 0],
+      ),
+      isEmpty,
+    );
+    final afGraph = MediaKitAudioEngine.buildEqualizerAfGraph(
+      enabled: true,
+      bandsDb: const [5.5, 0, 0, 0, 0, 3.0, 0, 0, 0, -2.0],
+    );
+    expect(afGraph, startsWith('lavfi=['));
+    expect(afGraph, contains('equalizer=f=31:t=q:w=1.41:g=5.5'));
+    expect(afGraph, contains('equalizer=f=1000:t=q:w=1.41:g=3.0'));
+    expect(afGraph, contains('equalizer=f=16000:t=q:w=1.41:g=-2.0'));
+
+    // 2. Verify PlayerController settings, Sleep Timer & JSON backup round-trip.
+    final fakeEngine = FakeAudioEngine();
+    final repo = SqliteLibraryRepository.inMemory();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final controller = container.read(playerControllerProvider.notifier);
+    await controller.applyEqPreset('bass_boost');
+    await controller.setMonoAudio(true);
+    await controller.setGaplessPlayback(false);
+    await controller.setCrossfadeSeconds(9);
+    await controller.setThemeSurfaceMode(EvalThemeSurfaceMode.oledBlack);
+    await controller.setAlbumArtStyle(EvalAlbumArtStyle.staticCover);
+    await controller.setLyricsFontScale(1.25);
+    await controller.selectAudioDevice(
+      const EvalAudioDevice(name: 'wasapi/dac', description: 'FiiO K7 USB DAC'),
+    );
+    controller.setSleepTimerEndOfTrack();
+    final pl = await controller.createPlaylist('Audiophile Chill');
+
+    var s = container.read(playerControllerProvider);
+    expect(fakeEngine.eqEnabled, isTrue);
+    expect(fakeEngine.monoAudio, isTrue);
+    expect(fakeEngine.gaplessPlayback, isFalse);
+    expect(fakeEngine.crossfadeSeconds, 9);
+    expect(fakeEngine.selectedDevice.name, 'wasapi/dac');
+    expect(s.isSleepTimerActive, isTrue);
+    expect(s.themeSurfaceMode, EvalThemeSurfaceMode.oledBlack);
+    expect(s.ambientGlowEnabled, isFalse);
+
+    final backupJson = controller.exportBackupJson();
+    expect(backupJson, contains('evalaudio_backup_v1'));
+    expect(backupJson, contains(pl.name));
+
+    // Reset all settings to factory defaults, then import backup back.
+    await controller.resetAllSettings();
+    s = container.read(playerControllerProvider);
+    expect(s.eqEnabled, isFalse);
+    expect(s.monoAudio, isFalse);
+    expect(s.gaplessPlayback, isTrue);
+    expect(s.crossfadeSeconds, 0);
+    expect(s.themeSurfaceMode, EvalThemeSurfaceMode.ambientBlur);
+
+    await controller.importBackupJson(backupJson);
+    s = container.read(playerControllerProvider);
+    expect(s.eqEnabled, isTrue);
+    expect(s.eqPresetId, 'bass_boost');
+    expect(s.monoAudio, isTrue);
+    expect(s.crossfadeSeconds, 9);
+    expect(s.themeSurfaceMode, EvalThemeSurfaceMode.oledBlack);
+    expect(s.albumArtStyle, EvalAlbumArtStyle.staticCover);
+    expect(s.lyricsFontScale, 1.25);
+  });
+
+  testWidgets(
+      'Adaptive Settings renders 2-pane Master-Detail on Desktop (1280px) & Stack Nav on Android Mobile (390px)',
+      (WidgetTester tester) async {
+    final fakeEngine = FakeAudioEngine();
+    final repo = InMemoryLibraryRepository();
+
+    // 1. Desktop 2-pane Master-Detail (1280x800)
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+          platformCapabilitiesProvider.overrideWithValue(
+            const PlatformCapabilities(
+              isAndroid: false,
+              isWindows: true,
+              supportsWasapiExclusive: true,
+              supportsLocalFfmpegSplit: true,
+              supportsDragAndDrop: true,
+              supportsHaptics: false,
+              platformBadge: 'WINDOWS // BENTO GRID',
+            ),
+          ),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text('SETTINGS'));
+    await tester.pumpAndSettle();
+
+    // Both left root categories AND right Audio detail pane visible at once!
+    expect(find.text('Audio & Playback'), findsOneWidget);
+    expect(find.text('Appearance & UI'), findsOneWidget);
+    expect(find.text('WASAPI Exclusive Mode (Bit-Perfect)'), findsOneWidget);
+    expect(find.text('10-Band Graphic Equalizer'), findsOneWidget);
+
+    // Switch right pane to Appearance & UI -> OLED BLACK
+    await tester.tap(find.text('Appearance & UI'));
+    await tester.pumpAndSettle();
+    expect(find.text('OLED BLACK'), findsOneWidget);
+    await tester.tap(find.text('OLED BLACK'));
+    await tester.pumpAndSettle();
+
+    // Switch right pane to About & Diagnostics
+    await tester.tap(find.text('About & Diagnostics'));
+    await tester.pumpAndSettle();
+    expect(find.text('LIVE AUDIO ENGINE DIAGNOSTICS'), findsOneWidget);
+
+    // 2. Android Mobile Stack Navigation (390x844)
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpWidget(
+      ProviderScope(
+        key: const ValueKey('mobile_settings_scope'),
+        overrides: [
+          audioEngineProvider.overrideWithValue(fakeEngine),
+          libraryRepositoryProvider.overrideWithValue(repo),
+          platformCapabilitiesProvider.overrideWithValue(
+            const PlatformCapabilities.androidMobile(),
+          ),
+          platformMediaBridgeProvider.overrideWithValue(
+            NoopPlatformMediaBridge(),
+          ),
+        ],
+        child: const EvalAudioApp(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Settings'));
+    await tester.pumpAndSettle();
+
+    // Root stack screen shows 6 categories (detail not pushed yet)
+    expect(find.text('Audio & Playback'), findsOneWidget);
+    expect(find.text('Sync & Devices'), findsOneWidget);
+    expect(find.text('WASAPI Exclusive Mode (Bit-Perfect)'), findsNothing);
+
+    // Tap Audio & Playback -> pushes detail sub-page with BACK button & hides WASAPI
+    await tester.tap(find.text('Audio & Playback'));
+    await tester.pumpAndSettle();
+    expect(find.text('BACK'), findsOneWidget);
+    expect(find.text('WASAPI Exclusive Mode (Bit-Perfect)'), findsNothing);
+    expect(find.text('Android Audio Pipeline & Bluetooth'), findsOneWidget);
+
+    // Tap BACK -> returns to root 6-item list, then push Sync & Devices
+    await tester.tap(find.text('BACK'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Sync & Devices'));
+    await tester.pumpAndSettle();
+    expect(find.text('Wi-Fi Only Sync & Cover Downloads'), findsOneWidget);
+    expect(find.text('Background Playback Protection'), findsOneWidget);
+  });
+}
+
+class _FakeMetadataLookup extends MetadataLookupService {
+  @override
+  Future<List<MetadataSuggestion>> searchSuggestions(
+    String query, {
+    int limit = 8,
+  }) async {
+    return const [
+      MetadataSuggestion(
+        title: 'Different Catalog Title',
+        artist: 'Different Catalog Artist',
+        album: 'Different Album',
+        genre: 'Pop',
+        artworkUrl: 'https://example.com/cover.jpg',
+      ),
+    ];
+  }
+
+  @override
+  Future<String?> downloadCoverArt(String imageUrl, String cacheDirPath) async {
+    return null;
+  }
 }
 
 class _FakeFfmpegSplitter extends FfmpegSplitterService {

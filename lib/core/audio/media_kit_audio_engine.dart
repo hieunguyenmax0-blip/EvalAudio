@@ -23,8 +23,11 @@ class MediaKitAudioEngine implements AudioEngineService {
       StreamController<int>.broadcast();
   final StreamController<double> _volumeController =
       StreamController<double>.broadcast();
+  final StreamController<List<EvalAudioDevice>> _devicesController =
+      StreamController<List<EvalAudioDevice>>.broadcast();
 
   List<AudioTrack> _currentQueue = const [];
+  List<EvalAudioDevice> _cachedDevices = const [EvalAudioDevice.auto];
   AudioTechSpecs _latestSpecs = const AudioTechSpecs();
   bool _isMutatingQueue = false;
 
@@ -86,6 +89,13 @@ class MediaKitAudioEngine implements AudioEngineService {
 
     _subscriptions.add(
       _player.stream.position.listen(_handleFadeEnvelope),
+    );
+
+    _subscriptions.add(
+      _player.stream.audioDevices.listen((devices) {
+        _cachedDevices = _mapDevices(devices);
+        _devicesController.add(_cachedDevices);
+      }),
     );
 
     _subscriptions.add(
@@ -181,6 +191,51 @@ class MediaKitAudioEngine implements AudioEngineService {
   Stream<String> get errorStream => _player.stream.error;
 
   @override
+  Stream<List<EvalAudioDevice>> get audioDevicesStream =>
+      _devicesController.stream;
+
+  @override
+  List<EvalAudioDevice> get currentAudioDevices => _cachedDevices;
+
+  List<EvalAudioDevice> _mapDevices(List<AudioDevice> raw) {
+    final mapped = <EvalAudioDevice>[EvalAudioDevice.auto];
+    final seen = <String>{'auto'};
+    for (final d in raw) {
+      if (d.name.isEmpty || !seen.add(d.name)) continue;
+      mapped.add(EvalAudioDevice(name: d.name, description: d.description));
+    }
+    return List.unmodifiable(mapped);
+  }
+
+  /// Pure deterministic libmpv `af` filter graph generator for the 10-band ISO
+  /// equalizer (`lavfi=[equalizer=...]`), returning empty string when flat/off.
+  static String buildEqualizerAfGraph({
+    required bool enabled,
+    required List<double> bandsDb,
+  }) {
+    if (!enabled || bandsDb.isEmpty) return '';
+    final stages = <String>[];
+    final count = math.min(kEqBandFrequenciesHz.length, bandsDb.length);
+    for (var i = 0; i < count; i++) {
+      final gain = bandsDb[i].clamp(-12.0, 12.0);
+      if (gain.abs() < 0.05) continue;
+      final freq = kEqBandFrequenciesHz[i];
+      stages.add(
+        'equalizer=f=$freq:t=q:w=1.41:g=${gain.toStringAsFixed(1)}',
+      );
+    }
+    if (stages.isEmpty) return '';
+    return 'lavfi=[${stages.join(',')}]';
+  }
+
+  Media _toMedia(AudioTrack track) {
+    final cleanPath = track.isRemoteStream
+        ? track.path
+        : AudioTrack.normalizeLocalPath(track.path);
+    return Media(cleanPath);
+  }
+
+  @override
   Future<void> setQueue(List<AudioTrack> tracks, {int initialIndex = 0}) async {
     _currentQueue = List.unmodifiable(tracks);
     if (tracks.isEmpty) {
@@ -189,7 +244,7 @@ class MediaKitAudioEngine implements AudioEngineService {
     }
 
     final safeIndex = initialIndex.clamp(0, tracks.length - 1);
-    final mediaItems = tracks.map((t) => Media(t.path)).toList(growable: false);
+    final mediaItems = tracks.map(_toMedia).toList(growable: false);
     _lastTrackIndex = safeIndex;
     _isUnloadedByStop = false;
     _applyFadeInOnCurrentTrack = false;
@@ -228,7 +283,7 @@ class MediaKitAudioEngine implements AudioEngineService {
       _lastTrackIndex = safeIndex;
       await _player.open(
         Playlist(
-          tracks.map((t) => Media(t.path)).toList(growable: false),
+          tracks.map(_toMedia).toList(growable: false),
           index: safeIndex,
         ),
         play: false,
@@ -251,11 +306,11 @@ class MediaKitAudioEngine implements AudioEngineService {
         await _player.remove(i);
       }
       for (var i = 0; i < safeIndex; i++) {
-        await _player.add(Media(tracks[i].path));
+        await _player.add(_toMedia(tracks[i]));
         await _player.move(i + 1, i);
       }
       for (var i = safeIndex + 1; i < tracks.length; i++) {
-        await _player.add(Media(tracks[i].path));
+        await _player.add(_toMedia(tracks[i]));
       }
 
       _currentQueue = List.unmodifiable(tracks);
@@ -359,6 +414,21 @@ class MediaKitAudioEngine implements AudioEngineService {
   }
 
   @override
+  Future<void> setAudioDevice(EvalAudioDevice device) async {
+    try {
+      if (device.name == 'auto') {
+        await _player.setAudioDevice(AudioDevice.auto());
+      } else {
+        await _player.setAudioDevice(
+          AudioDevice(device.name, device.description),
+        );
+      }
+    } catch (_) {
+      // Fallback gracefully if selected device was disconnected.
+    }
+  }
+
+  @override
   Future<void> setReplayGainMode(EvalReplayGainMode mode) {
     final mpvValue = switch (mode) {
       EvalReplayGainMode.off => 'no',
@@ -374,8 +444,27 @@ class MediaKitAudioEngine implements AudioEngineService {
   }
 
   @override
+  Future<void> setGaplessPlayback(bool enabled) {
+    return _setMpvProperty('gapless-audio', enabled ? 'yes' : 'no');
+  }
+
+  @override
+  Future<void> setMonoAudio(bool enabled) {
+    return _setMpvProperty('audio-channels', enabled ? 'mono' : 'auto-safe');
+  }
+
+  @override
+  Future<void> setEqualizer({
+    required bool enabled,
+    required List<double> bandsDb,
+  }) {
+    final filter = buildEqualizerAfGraph(enabled: enabled, bandsDb: bandsDb);
+    return _setMpvProperty('af', filter);
+  }
+
+  @override
   Future<void> setCrossfadeSeconds(int seconds) async {
-    _crossfadeSeconds = seconds.clamp(0, 8);
+    _crossfadeSeconds = seconds.clamp(0, 12);
     if (_crossfadeSeconds == 0) {
       _applyFadeInOnCurrentTrack = false;
       _lastAppliedGain = 1.0;
@@ -391,6 +480,7 @@ class MediaKitAudioEngine implements AudioEngineService {
     await _volumeController.close();
     await _indexController.close();
     await _specsController.close();
+    await _devicesController.close();
     await _player.dispose();
   }
 }

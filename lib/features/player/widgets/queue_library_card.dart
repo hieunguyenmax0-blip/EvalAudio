@@ -1,25 +1,40 @@
 import 'dart:io';
 
 import 'package:eval_audio/core/audio/track_model.dart';
+import 'package:eval_audio/features/library/track_action_menu.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
-import 'package:eval_audio/features/player/widgets/tag_editor_dialog.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 class QueueLibraryCard extends ConsumerStatefulWidget {
-  const QueueLibraryCard({super.key, this.maxListHeight});
+  const QueueLibraryCard({
+    super.key,
+    this.maxListHeight,
+    this.expandHeight = false,
+    this.onOpenLyrics,
+  });
 
   final double? maxListHeight;
+  final bool expandHeight;
+  final VoidCallback? onOpenLyrics;
 
   @override
   ConsumerState<QueueLibraryCard> createState() => _QueueLibraryCardState();
 }
 
 class _QueueLibraryCardState extends ConsumerState<QueueLibraryCard> {
-  final TextEditingController _searchController = TextEditingController();
+  late final TextEditingController _searchController;
+
+  @override
+  void initState() {
+    super.initState();
+    _searchController = TextEditingController(
+      text: ref.read(playerControllerProvider).searchQuery,
+    );
+  }
 
   @override
   void dispose() {
@@ -27,14 +42,104 @@ class _QueueLibraryCardState extends ConsumerState<QueueLibraryCard> {
     super.dispose();
   }
 
+  Future<void> _confirmClearLibrary(
+    int trackCount,
+    PlayerController controller,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: EvalColors.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(18),
+          side: const BorderSide(color: EvalColors.borderActive),
+        ),
+        title: Text(
+          'CLEAR LIBRARY?',
+          style: EvalTheme.monoStyle(
+            fontSize: 12,
+            fontWeight: FontWeight.w700,
+            color: EvalColors.accent,
+            letterSpacing: 1.5,
+          ),
+        ),
+        content: Text(
+          'Remove all $trackCount songs from EvalAudio\'s library list?\n\n'
+          'Your actual audio files on disk will NOT be deleted.',
+          style: const TextStyle(
+            fontSize: 12.5,
+            color: EvalColors.textSecondary,
+            height: 1.45,
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: EvalColors.accent,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: Text(
+              'CLEAR LIST',
+              style: EvalTheme.monoStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) {
+      _searchController.clear();
+      await controller.clearLibrary();
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(playerControllerProvider);
     final controller = ref.read(playerControllerProvider.notifier);
+
+    // Keep text box synchronized with provider searchQuery across tab switches.
+    if (_searchController.text != state.searchQuery) {
+      _searchController.value = TextEditingValue(
+        text: state.searchQuery,
+        selection: TextSelection.collapsed(offset: state.searchQuery.length),
+      );
+    }
+
     final visibleTracks = state.filteredLibraryTracks;
+
+    final listWidget = ListView.separated(
+      shrinkWrap: !widget.expandHeight,
+      itemCount: visibleTracks.length,
+      separatorBuilder: (_, _) => const Divider(
+        height: 1,
+        color: EvalColors.border,
+      ),
+      itemBuilder: (context, index) {
+        final track = visibleTracks[index];
+        final isSelected = state.currentTrack?.id == track.id;
+        return _QueueRow(
+          index: index,
+          track: track,
+          isSelected: isSelected,
+          isPlaying: isSelected && state.isPlaying,
+          onTap: () => controller.playFromFilteredLibrary(index),
+          onOpenLyrics: widget.onOpenLyrics,
+        );
+      },
+    );
 
     return BentoCard(
       label: 'Local Library (${visibleTracks.length}/${state.libraryTracks.length})',
+      expandChild: widget.expandHeight,
       trailing: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -73,7 +178,11 @@ class _QueueLibraryCardState extends ConsumerState<QueueLibraryCard> {
                 controller.setSearchQuery('');
               },
               onFilterChanged: controller.setFilterMode,
-              onClearLibrary: controller.clearLibrary,
+              onSortChanged: controller.setSortMode,
+              onClearLibrary: () => _confirmClearLibrary(
+                state.libraryTracks.length,
+                controller,
+              ),
             ),
             const SizedBox(height: 12),
           ],
@@ -107,40 +216,51 @@ class _QueueLibraryCardState extends ConsumerState<QueueLibraryCard> {
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 28),
               child: Center(
-                child: Text(
-                  'NO TRACKS MATCH "${state.searchQuery.toUpperCase()}"',
-                  style: EvalTheme.monoStyle(
-                    fontSize: 11,
-                    color: EvalColors.textSecondary,
-                  ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      state.searchQuery.trim().isNotEmpty
+                          ? 'NO TRACKS MATCH "${state.searchQuery.trim().toUpperCase()}"'
+                          : 'NO TRACKS IN THIS FILTER',
+                      textAlign: TextAlign.center,
+                      style: EvalTheme.monoStyle(
+                        fontSize: 11,
+                        color: EvalColors.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        _searchController.clear();
+                        controller.setSearchQuery('');
+                        controller.setFilterMode(LibraryFilterMode.all);
+                      },
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: EvalColors.textPrimary,
+                        side: const BorderSide(color: EvalColors.borderActive),
+                      ),
+                      icon: const Icon(Icons.clear_all_rounded, size: 15),
+                      label: Text(
+                        'RESET SEARCH & FILTERS',
+                        style: EvalTheme.monoStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             )
+          else if (widget.expandHeight)
+            Expanded(child: listWidget)
           else
             ConstrainedBox(
               constraints: BoxConstraints(
                 maxHeight: widget.maxListHeight ?? 340,
               ),
-              child: ListView.separated(
-                shrinkWrap: true,
-                itemCount: visibleTracks.length,
-                separatorBuilder: (_, _) => const Divider(
-                  height: 1,
-                  color: EvalColors.border,
-                ),
-                itemBuilder: (context, index) {
-                  final track = visibleTracks[index];
-                  final isSelected = state.currentTrack?.id == track.id;
-                  return _QueueRow(
-                    index: index,
-                    track: track,
-                    isSelected: isSelected,
-                    isPlaying: isSelected && state.isPlaying,
-                    onTap: () => controller.playFromFilteredLibrary(index),
-                    onEditTag: () => QuickTagEditorDialog.show(context, track),
-                  );
-                },
-              ),
+              child: listWidget,
             ),
         ],
       ),
@@ -155,6 +275,7 @@ class _SearchAndFilterBar extends StatelessWidget {
     required this.onSearchChanged,
     required this.onClearSearch,
     required this.onFilterChanged,
+    required this.onSortChanged,
     required this.onClearLibrary,
   });
 
@@ -163,6 +284,7 @@ class _SearchAndFilterBar extends StatelessWidget {
   final ValueChanged<String> onSearchChanged;
   final VoidCallback onClearSearch;
   final ValueChanged<LibraryFilterMode> onFilterChanged;
+  final ValueChanged<LibrarySortMode> onSortChanged;
   final VoidCallback onClearLibrary;
 
   @override
@@ -226,9 +348,68 @@ class _SearchAndFilterBar extends StatelessWidget {
               onTap: () => onFilterChanged(LibraryFilterMode.lossless),
             ),
             _FilterChip(
+              label: '♥ FAV (${state.favoritesCount})',
+              selected: state.filterMode == LibraryFilterMode.favorites,
+              onTap: () => onFilterChanged(LibraryFilterMode.favorites),
+            ),
+            _FilterChip(
               label: 'STANDARD',
               selected: state.filterMode == LibraryFilterMode.standard,
               onTap: () => onFilterChanged(LibraryFilterMode.standard),
+            ),
+            PopupMenuButton<LibrarySortMode>(
+              tooltip: 'Sort Library',
+              color: EvalColors.surfaceElevated,
+              onSelected: onSortChanged,
+              itemBuilder: (_) => LibrarySortMode.values
+                  .map(
+                    (mode) => PopupMenuItem<LibrarySortMode>(
+                      value: mode,
+                      child: Row(
+                        children: [
+                          Icon(
+                            state.sortMode == mode
+                                ? Icons.check_rounded
+                                : Icons.sort_rounded,
+                            size: 15,
+                            color: state.sortMode == mode
+                                ? EvalColors.accent
+                                : EvalColors.textSecondary,
+                          ),
+                          const SizedBox(width: 8),
+                          Text(mode.shortLabel),
+                        ],
+                      ),
+                    ),
+                  )
+                  .toList(growable: false),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
+                decoration: BoxDecoration(
+                  color: EvalColors.surfaceElevated,
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: EvalColors.borderActive),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.sort_rounded,
+                      size: 13,
+                      color: EvalColors.textSecondary,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      state.sortMode.shortLabel,
+                      style: EvalTheme.monoStyle(
+                        fontSize: 9.5,
+                        fontWeight: FontWeight.w700,
+                        color: EvalColors.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
             if (state.lastScanElapsedMs != null)
               Container(
@@ -462,7 +643,7 @@ class _QueueRow extends StatelessWidget {
     required this.isSelected,
     required this.isPlaying,
     required this.onTap,
-    required this.onEditTag,
+    this.onOpenLyrics,
   });
 
   final int index;
@@ -470,7 +651,7 @@ class _QueueRow extends StatelessWidget {
   final bool isSelected;
   final bool isPlaying;
   final VoidCallback onTap;
-  final VoidCallback onEditTag;
+  final VoidCallback? onOpenLyrics;
 
   @override
   Widget build(BuildContext context) {
@@ -585,24 +766,40 @@ class _QueueRow extends StatelessWidget {
                 ),
               ),
             ),
-            if (!track.isRemoteStream) ...[
-              const SizedBox(width: 4),
+            if (track.isFavorite) ...[
+              const Icon(
+                Icons.favorite_rounded,
+                size: 12,
+                color: EvalColors.accent,
+              ),
+              const SizedBox(width: 6),
+            ],
+            if (isSelected && onOpenLyrics != null) ...[
               Tooltip(
-                message: 'Auto-Tag / Edit Metadata',
+                message: 'Open Synced Lyrics for this track',
                 child: InkWell(
-                  onTap: onEditTag,
+                  onTap: onOpenLyrics,
                   borderRadius: BorderRadius.circular(6),
-                  child: const Padding(
-                    padding: EdgeInsets.all(5),
-                    child: Icon(
-                      Icons.edit_outlined,
-                      size: 14,
-                      color: EvalColors.textMuted,
+                  child: Container(
+                    padding: const EdgeInsets.all(5),
+                    decoration: BoxDecoration(
+                      color: EvalColors.accentSoft,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Icon(
+                      Icons.lyrics_rounded,
+                      size: 13,
+                      color: EvalColors.accent,
                     ),
                   ),
                 ),
               ),
+              const SizedBox(width: 4),
             ],
+            TrackActionMenuButton(
+              track: track,
+              onOpenLyrics: onOpenLyrics,
+            ),
           ],
         ),
       ),

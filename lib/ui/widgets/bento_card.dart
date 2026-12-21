@@ -1,7 +1,9 @@
 import 'package:eval_audio/ui/theme/eval_theme.dart';
+import 'package:eval_audio/ui/widgets/ambient_glow_backdrop.dart';
 import 'package:flutter/material.dart';
 
-/// Core Bento Grid container with Tactile Dark Hardware styling.
+/// Core Bento Grid container with Tactile Dark Hardware styling that adapts
+/// smoothly to translucent frosted glass when [AmbientSurfaceScope] is active.
 class BentoCard extends StatelessWidget {
   const BentoCard({
     super.key,
@@ -10,6 +12,8 @@ class BentoCard extends StatelessWidget {
     this.trailing,
     this.padding = const EdgeInsets.all(18),
     this.isActive = false,
+    this.expandChild = false,
+    this.transparentHero = false,
   });
 
   final Widget child;
@@ -17,23 +21,34 @@ class BentoCard extends StatelessWidget {
   final Widget? trailing;
   final EdgeInsetsGeometry padding;
   final bool isActive;
+  final bool expandChild;
+  final bool transparentHero;
 
   @override
   Widget build(BuildContext context) {
+    final ambient = AmbientSurfaceScope.maybeOf(context);
+    final fillColor = ambient != null
+        ? ambient.cardFill(hero: transparentHero)
+        : EvalColors.surface;
+    final borderColor = ambient != null
+        ? ambient.borderColor(isActive: isActive)
+        : (isActive ? EvalColors.accent.withAlpha(115) : EvalColors.border);
+
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 220),
+      duration: const Duration(milliseconds: 280),
+      curve: Curves.easeOutCubic,
       decoration: BoxDecoration(
-        color: EvalColors.surface,
+        color: fillColor,
         borderRadius: BorderRadius.circular(20),
         border: Border.all(
-          color: isActive ? EvalColors.accent.withAlpha(115) : EvalColors.border,
+          color: borderColor,
           width: 1,
         ),
       ),
       padding: padding,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
+        mainAxisSize: expandChild ? MainAxisSize.max : MainAxisSize.min,
         children: [
           if (label != null || trailing != null) ...[
             Row(
@@ -77,7 +92,7 @@ class BentoCard extends StatelessWidget {
             ),
             const SizedBox(height: 14),
           ],
-          child,
+          expandChild ? Expanded(child: child) : child,
         ],
       ),
     );

@@ -1,9 +1,11 @@
 import 'package:eval_audio/core/audio/audio_engine.dart';
+import 'package:eval_audio/core/platform/platform_capabilities.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
 import 'package:eval_audio/ui/widgets/nothing_hardware_slider.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 class TransportCard extends ConsumerStatefulWidget {
@@ -14,6 +16,8 @@ class TransportCard extends ConsumerStatefulWidget {
 }
 
 enum _DeckMode { volume, speed }
+
+void _noopCallback() {}
 
 class _TransportCardState extends ConsumerState<TransportCard> {
   static const List<double> _speedPresets = [
@@ -51,7 +55,10 @@ class _TransportCardState extends ConsumerState<TransportCard> {
     }
   }
 
-  void _toggleDeckMode() {
+  void _toggleDeckMode(bool enableHaptics) {
+    if (enableHaptics) {
+      HapticFeedback.lightImpact();
+    }
     setState(() {
       _deckMode =
           _deckMode == _DeckMode.volume ? _DeckMode.speed : _DeckMode.volume;
@@ -61,7 +68,15 @@ class _TransportCardState extends ConsumerState<TransportCard> {
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(playerControllerProvider);
+    final caps = ref.watch(platformCapabilitiesProvider);
     final controller = ref.read(playerControllerProvider.notifier);
+
+    void hapticTap(VoidCallback action) {
+      if (caps.supportsHaptics) {
+        HapticFeedback.lightImpact();
+      }
+      action();
+    }
 
     final loopIcon = switch (state.loopMode) {
       EvalLoopMode.off => Icons.repeat_rounded,
@@ -118,30 +133,33 @@ class _TransportCardState extends ConsumerState<TransportCard> {
                 tooltip: 'Smart Shuffle (Ctrl+S)',
                 icon: Icons.shuffle_rounded,
                 isToggled: state.isShuffle,
-                onPressed: controller.toggleShuffle,
+                onPressed: () => hapticTap(controller.toggleShuffle),
               ),
               _HardwareButton(
                 tooltip: 'Previous (Ctrl+Left)',
                 icon: Icons.skip_previous_rounded,
-                onPressed: state.hasTrack ? controller.previous : null,
+                onPressed: state.hasTrack
+                    ? () => hapticTap(controller.previous)
+                    : null,
               ),
               _PrimaryPlayButton(
                 isPlaying: state.isPlaying,
                 onPressed:
                     (state.hasTrack || state.filteredLibraryTracks.isNotEmpty)
-                        ? controller.playOrPause
+                        ? () => hapticTap(controller.playOrPause)
                         : null,
               ),
               _HardwareButton(
                 tooltip: 'Next (Ctrl+Right)',
                 icon: Icons.skip_next_rounded,
-                onPressed: state.hasTrack ? controller.next : null,
+                onPressed:
+                    state.hasTrack ? () => hapticTap(controller.next) : null,
               ),
               _HardwareButton(
                 tooltip: 'Repeat: ${state.loopMode.name} (Ctrl+L)',
                 icon: loopIcon,
                 isToggled: state.loopMode != EvalLoopMode.off,
-                onPressed: controller.cycleLoopMode,
+                onPressed: () => hapticTap(controller.cycleLoopMode),
               ),
             ],
           ),
@@ -193,6 +211,7 @@ class _TransportCardState extends ConsumerState<TransportCard> {
                         ? NothingDotSlider(
                             key: const ValueKey('deck_speed'),
                             embedded: true,
+                            enableHaptics: caps.supportsHaptics,
                             height: 46,
                             value: state.playbackRate.clamp(0.5, 3.0),
                             min: 0.5,
@@ -201,7 +220,8 @@ class _TransportCardState extends ConsumerState<TransportCard> {
                             wheelStep: 0.05,
                             leadingIcon: Icons.speed_rounded,
                             leadingTooltip: 'Reset tốc độ về 1.0x',
-                            onLeadingTap: () => controller.setPlaybackRate(1.0),
+                            onLeadingTap: () =>
+                                hapticTap(() => controller.setPlaybackRate(1.0)),
                             valueLabel:
                                 _formatRate(state.playbackRate).toUpperCase(),
                             activeColor: EvalColors.hiResGold,
@@ -214,12 +234,13 @@ class _TransportCardState extends ConsumerState<TransportCard> {
                               accentColor: EvalColors.accent,
                               isHighlighted: false,
                               tooltip: 'Quay lại chỉnh Âm lượng',
-                              onTap: _toggleDeckMode,
+                              onTap: () => _toggleDeckMode(caps.supportsHaptics),
                             ),
                           )
                         : NothingDotSlider(
                             key: const ValueKey('deck_volume'),
                             embedded: true,
+                            enableHaptics: caps.supportsHaptics,
                             height: 46,
                             value: state.volume,
                             min: 0.0,
@@ -228,8 +249,9 @@ class _TransportCardState extends ConsumerState<TransportCard> {
                             leadingIcon: volumeIcon,
                             leadingTooltip:
                                 state.volume <= 0.005 ? 'Bật tiếng' : 'Tắt tiếng',
-                            onLeadingTap: () =>
-                                _toggleMute(state.volume, controller),
+                            onLeadingTap: () => hapticTap(
+                              () => _toggleMute(state.volume, controller),
+                            ),
                             valueLabel: '${(state.volume * 100).round()}%',
                             activeColor: EvalColors.accent,
                             onDragStateChanged: (d) =>
@@ -243,8 +265,9 @@ class _TransportCardState extends ConsumerState<TransportCard> {
                               isHighlighted: isCustomSpeed,
                               tooltip:
                                   'Chuyển sang chỉnh tốc độ 0.5x–3.0x (Chuột phải/Giữ để về 1.0x)',
-                              onTap: _toggleDeckMode,
-                              onReset: () => controller.setPlaybackRate(1.0),
+                              onTap: () => _toggleDeckMode(caps.supportsHaptics),
+                              onReset: () =>
+                                  hapticTap(() => controller.setPlaybackRate(1.0)),
                             ),
                           ),
                   ),
@@ -289,8 +312,10 @@ class _TransportCardState extends ConsumerState<TransportCard> {
                                             _formatRate(preset).toUpperCase(),
                                         isSelected: active,
                                         isDefault: preset == 1.0,
-                                        onTap: () =>
-                                            controller.setPlaybackRate(preset),
+                                        onTap: () => hapticTap(
+                                          () => controller
+                                              .setPlaybackRate(preset),
+                                        ),
                                       );
                                     }).toList(growable: false),
                                   ),
@@ -325,13 +350,23 @@ class _TransportCardState extends ConsumerState<TransportCard> {
                 isHighlighted: state.replayGainMode != EvalReplayGainMode.off,
                 onTap: controller.cycleReplayGain,
               ),
-              _AudioModePill(
-                tooltip: 'Windows WASAPI Exclusive bit-perfect audio mode',
-                label: exclusiveLabel,
-                isHighlighted: state.exclusiveAudio,
-                goldAccent: true,
-                onTap: controller.toggleExclusiveAudio,
-              ),
+              if (caps.supportsWasapiExclusive)
+                _AudioModePill(
+                  tooltip: 'Windows WASAPI Exclusive bit-perfect audio mode',
+                  label: exclusiveLabel,
+                  isHighlighted: state.exclusiveAudio,
+                  goldAccent: true,
+                  onTap: controller.toggleExclusiveAudio,
+                )
+              else
+                const _AudioModePill(
+                  tooltip:
+                      'Android Foreground MediaSession & Background Playback active',
+                  label: 'BG AUDIO: ON',
+                  isHighlighted: true,
+                  goldAccent: true,
+                  onTap: _noopCallback,
+                ),
             ],
           ),
         ],
