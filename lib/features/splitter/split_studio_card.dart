@@ -176,6 +176,35 @@ class _SplitStudioCardState extends ConsumerState<SplitStudioCard> {
     }
   }
 
+  void _useWholeFileAsSingleTrack() {
+    final probe = _probe;
+    if (probe == null) return;
+
+    final rawBase = probe.titleTag ?? p.basenameWithoutExtension(probe.filePath);
+    final parsed = FilenameCleaner.parseArtistAndTitle(rawBase);
+    final artistInput = _artistCtrl.text.trim();
+    final resolvedArtist =
+        (artistInput.isNotEmpty && artistInput.toLowerCase() != 'unknown artist')
+            ? artistInput
+            : parsed.artist;
+
+    setState(() {
+      _segments = [
+        SplitSegment(
+          index: 1,
+          title: parsed.title,
+          artist: resolvedArtist,
+          start: Duration.zero,
+          end: probe.duration,
+        ),
+      ];
+      _detectionSource = SplitDetectionSource.timestamps;
+      _showTimestampInput = false;
+      _statusMessage =
+          'Prepared 1 full song ("${parsed.title}") — edit title/artist if needed, then tap SPLIT.';
+    });
+  }
+
   void _parsePastedTimestamps() {
     final probe = _probe;
     if (probe == null) return;
@@ -497,6 +526,15 @@ class _SplitStudioCardState extends ConsumerState<SplitStudioCard> {
                                         : () => setState(() =>
                                             _showTimestampInput =
                                                 !_showTimestampInput),
+                                  ),
+                                  _StudioPill(
+                                    icon: Icons.music_note_rounded,
+                                    label: '1 SONG (FULL)',
+                                    active: _segments.length == 1 &&
+                                        !_showTimestampInput,
+                                    onTap: _isSplitting
+                                        ? null
+                                        : _useWholeFileAsSingleTrack,
                                   ),
                                   _StudioPill(
                                     icon: Icons.graphic_eq_rounded,

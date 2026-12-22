@@ -1,16 +1,17 @@
 import 'package:flutter/material.dart';
 
-/// Tactile Dark Hardware + Dot-Matrix design tokens for EvalAudio.
+/// Tactile Matte Charcoal (#181A1B) + Tech Glyph Dot-Matrix design tokens for EvalAudio.
 abstract final class EvalColors {
-  static const Color background = Color(0xFF0D0D0D);
-  static const Color surface = Color(0xFF141414);
-  static const Color surfaceElevated = Color(0xFF1C1C1E);
-  static const Color border = Color(0xFF262626);
-  static const Color borderActive = Color(0xFF3A3A3C);
+  static const Color background = Color(0xFF111315);
+  static const Color surface = Color(0xFF181A1B);
+  static const Color surfaceElevated = Color(0xFF212426);
+  static const Color border = Color(0xFF2B2F32);
+  static const Color borderActive = Color(0xFF3F4449);
+  static const Color dotMatrix = Color(0xFF24282B);
 
   static const Color textPrimary = Color(0xFFF5F5F5);
-  static const Color textSecondary = Color(0xFF8E8E93);
-  static const Color textMuted = Color(0xFF525257);
+  static const Color textSecondary = Color(0xFF94989E);
+  static const Color textMuted = Color(0xFF5A5F66);
 
   static const Color accent = Color(0xFFFF3B30);
   static const Color accentSoft = Color(0x29FF3B30);
@@ -18,12 +19,21 @@ abstract final class EvalColors {
 }
 
 abstract final class EvalTheme {
-  static const String monoFontFamily = 'Consolas';
+  static const String monoFontFamily = 'Space Mono';
   static const List<String> monoFallbacks = [
+    'Consolas',
     'JetBrains Mono',
     'IBM Plex Mono',
     'Courier New',
     'monospace',
+  ];
+
+  static const String sansFontFamily = 'Inter';
+  static const List<String> sansFallbacks = [
+    'Segoe UI',
+    'Roboto',
+    'Noto Sans',
+    'sans-serif',
   ];
 
   static TextStyle monoStyle({
@@ -43,10 +53,39 @@ abstract final class EvalTheme {
     );
   }
 
+  static TextStyle lyricsStyle({
+    double fontSize = 17,
+    FontWeight fontWeight = FontWeight.w600,
+    Color color = EvalColors.textPrimary,
+    double height = 1.4,
+    double letterSpacing = 0.1,
+  }) {
+    return TextStyle(
+      fontFamily: sansFontFamily,
+      fontFamilyFallback: const [
+        'Space Mono',
+        'Segoe UI',
+        'Roboto',
+        'sans-serif',
+      ],
+      fontSize: fontSize,
+      fontWeight: fontWeight,
+      color: color,
+      height: height,
+      letterSpacing: letterSpacing,
+    );
+  }
+
   static ThemeData dark() {
     final base = ThemeData.dark(useMaterial3: true);
     return base.copyWith(
       scaffoldBackgroundColor: EvalColors.background,
+      textTheme: base.textTheme.apply(
+        fontFamily: sansFontFamily,
+        fontFamilyFallback: sansFallbacks,
+        bodyColor: EvalColors.textPrimary,
+        displayColor: EvalColors.textPrimary,
+      ),
       colorScheme: const ColorScheme.dark(
         surface: EvalColors.surface,
         primary: EvalColors.accent,

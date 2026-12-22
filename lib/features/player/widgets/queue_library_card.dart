@@ -184,72 +184,78 @@ class _QueueLibraryCardState extends ConsumerState<QueueLibraryCard> {
                 controller,
               ),
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
           ],
           if (state.isScanning)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 36),
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: EvalColors.accent,
-                    ),
-                    SizedBox(height: 12),
-                    Text(
-                      'Scanning metadata & covers in background Isolate...',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: EvalColors.textSecondary),
-                    ),
-                  ],
+            _wrapExpandable(
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 20),
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: EvalColors.accent,
+                      ),
+                      SizedBox(height: 12),
+                      Text(
+                        'Scanning metadata & covers in background Isolate...',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: EvalColors.textSecondary),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             )
           else if (state.libraryTracks.isEmpty)
-            _EmptyLibraryState(
-              onPickFiles: controller.pickLocalFiles,
-              onPickFolder: controller.pickMusicFolder,
+            _wrapExpandable(
+              _EmptyLibraryState(
+                onPickFiles: controller.pickLocalFiles,
+                onPickFolder: controller.pickMusicFolder,
+              ),
             )
           else if (visibleTracks.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 28),
-              child: Center(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      state.searchQuery.trim().isNotEmpty
-                          ? 'NO TRACKS MATCH "${state.searchQuery.trim().toUpperCase()}"'
-                          : 'NO TRACKS IN THIS FILTER',
-                      textAlign: TextAlign.center,
-                      style: EvalTheme.monoStyle(
-                        fontSize: 11,
-                        color: EvalColors.textSecondary,
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    OutlinedButton.icon(
-                      onPressed: () {
-                        _searchController.clear();
-                        controller.setSearchQuery('');
-                        controller.setFilterMode(LibraryFilterMode.all);
-                      },
-                      style: OutlinedButton.styleFrom(
-                        foregroundColor: EvalColors.textPrimary,
-                        side: const BorderSide(color: EvalColors.borderActive),
-                      ),
-                      icon: const Icon(Icons.clear_all_rounded, size: 15),
-                      label: Text(
-                        'RESET SEARCH & FILTERS',
+            _wrapExpandable(
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 18),
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        state.searchQuery.trim().isNotEmpty
+                            ? 'NO TRACKS MATCH "${state.searchQuery.trim().toUpperCase()}"'
+                            : 'NO TRACKS IN THIS FILTER',
+                        textAlign: TextAlign.center,
                         style: EvalTheme.monoStyle(
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
+                          fontSize: 11,
+                          color: EvalColors.textSecondary,
                         ),
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 10),
+                      OutlinedButton.icon(
+                        onPressed: () {
+                          _searchController.clear();
+                          controller.setSearchQuery('');
+                          controller.setFilterMode(LibraryFilterMode.all);
+                        },
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: EvalColors.textPrimary,
+                          side: const BorderSide(color: EvalColors.borderActive),
+                        ),
+                        icon: const Icon(Icons.clear_all_rounded, size: 15),
+                        label: Text(
+                          'RESET SEARCH & FILTERS',
+                          style: EvalTheme.monoStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             )
@@ -263,6 +269,15 @@ class _QueueLibraryCardState extends ConsumerState<QueueLibraryCard> {
               child: listWidget,
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _wrapExpandable(Widget content) {
+    if (!widget.expandHeight) return content;
+    return Expanded(
+      child: Center(
+        child: SingleChildScrollView(child: content),
       ),
     );
   }
@@ -671,17 +686,13 @@ class _QueueRow extends StatelessWidget {
         child: Row(
           children: [
             if (hasCover)
-              Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(7),
-                  border: Border.all(
-                    color: isSelected ? EvalColors.accent : EvalColors.border,
-                  ),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(7),
+                child: SizedBox(
+                  width: 34,
+                  height: 34,
+                  child: Image.file(File(coverPath), fit: BoxFit.cover),
                 ),
-                clipBehavior: Clip.antiAlias,
-                child: Image.file(File(coverPath), fit: BoxFit.cover),
               )
             else
               SizedBox(

@@ -67,8 +67,10 @@ class AdaptivePlayerShell extends ConsumerStatefulWidget {
 
 class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
   bool _isDraggingOver = false;
+  bool _preferThreeColumnDesktop = true;
   EvalNavSection _navSection = EvalNavSection.nowPlaying;
   StageCompanionTab _companionTab = StageCompanionTab.library;
+  StageCompanionTab _centerQueueTab = StageCompanionTab.library;
   String? _pendingSplitFilePath;
 
   void _selectSection(EvalNavSection section, {bool enableHaptics = false}) {
@@ -214,11 +216,32 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
       },
     );
 
+    final centerQueueSwitcher = _CenterQueueTabBar(
+      activeTab: _centerQueueTab,
+      onTabSelected: (tab) => setState(() => _centerQueueTab = tab),
+    );
+    final centerQueuePanel = _centerQueueTab == StageCompanionTab.upNext
+        ? UpNextQueueCard(
+            expandHeight: true,
+            onOpenSongs: () => setState(() => _navSection = EvalNavSection.songs),
+          )
+        : QueueLibraryCard(
+            expandHeight: true,
+            onOpenLyrics: _jumpToLyricsStage,
+          );
+
     return switch (effectiveSection) {
       EvalNavSection.nowPlaying => isDesktop
           ? _DesktopNowPlayingStage(
+              preferThreeColumn: _preferThreeColumnDesktop,
               companionSwitcher: companionSwitcher,
               companionPanel: _buildStageCompanionPanel(isDesktop: true),
+              centerQueueSwitcher: centerQueueSwitcher,
+              centerQueuePanel: centerQueuePanel,
+              onOpenAudioSettings: () =>
+                  _selectSection(EvalNavSection.settings),
+              onFocusLibrary: () =>
+                  setState(() => _centerQueueTab = StageCompanionTab.library),
             )
           : _MobileNowPlayingStage(
               companionSwitcher: companionSwitcher,
@@ -285,10 +308,10 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
         isPlaying: state.isPlaying,
         child: DotGridBackdrop(
           dotColor: state.ambientGlowEnabled
-              ? Colors.white.withAlpha(17)
+              ? Colors.white.withAlpha(18)
               : (isOledBlack
-                  ? const Color(0xFF0F0F12)
-                  : const Color(0xFF19191C)),
+                  ? const Color(0xFF101014)
+                  : EvalColors.dotMatrix),
           child: Stack(
             children: [
               SafeArea(
@@ -314,11 +337,16 @@ class _AdaptivePlayerShellState extends ConsumerState<AdaptivePlayerShell> {
                               state: state,
                               caps: caps,
                               ambientPalette: ambientPalette,
+                              threeColumnEnabled: _preferThreeColumnDesktop,
+                              onToggleThreeColumn: () => setState(
+                                () => _preferThreeColumnDesktop =
+                                    !_preferThreeColumnDesktop,
+                              ),
                               onToggleAmbientGlow:
                                   controller.toggleAmbientGlow,
                               onSelect: (s) => _selectSection(s),
                             ),
-                            const SizedBox(width: 16),
+                            const SizedBox(width: 14),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -479,6 +507,8 @@ class _DesktopNavSidebar extends StatelessWidget {
     required this.state,
     required this.caps,
     required this.ambientPalette,
+    required this.threeColumnEnabled,
+    required this.onToggleThreeColumn,
     required this.onToggleAmbientGlow,
     required this.onSelect,
   });
@@ -487,6 +517,8 @@ class _DesktopNavSidebar extends StatelessWidget {
   final EvalPlayerState state;
   final PlatformCapabilities caps;
   final AmbientPalette ambientPalette;
+  final bool threeColumnEnabled;
+  final VoidCallback onToggleThreeColumn;
   final VoidCallback onToggleAmbientGlow;
   final ValueChanged<EvalNavSection> onSelect;
 
@@ -494,8 +526,8 @@ class _DesktopNavSidebar extends StatelessWidget {
   Widget build(BuildContext context) {
     final ambient = AmbientSurfaceScope.maybeOf(context);
     return Container(
-      width: 214,
-      padding: const EdgeInsets.all(14),
+      width: 204,
+      padding: const EdgeInsets.all(13),
       decoration: BoxDecoration(
         color: ambient?.chromeFill() ?? EvalColors.surface,
         borderRadius: BorderRadius.circular(20),
@@ -509,17 +541,8 @@ class _DesktopNavSidebar extends StatelessWidget {
           // Brand header
           Row(
             children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: state.isPlaying
-                      ? EvalColors.accent
-                      : EvalColors.textMuted,
-                ),
-              ),
-              const SizedBox(width: 8),
+              _EvalBrandMark(size: 26, isPlaying: state.isPlaying),
+              const SizedBox(width: 9),
               Expanded(
                 child: Text(
                   'EVALAUDIO',
@@ -535,7 +558,7 @@ class _DesktopNavSidebar extends StatelessWidget {
               ),
               const SizedBox(width: 6),
               Text(
-                'v0.9',
+                'v0.95',
                 style: EvalTheme.monoStyle(
                   fontSize: 9.5,
                   color: EvalColors.textMuted,
@@ -688,6 +711,63 @@ class _DesktopNavSidebar extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 6),
+          Tooltip(
+            message: threeColumnEnabled
+                ? '3-Column Tech Glyph Dashboard (Deck • Waveform • Lyrics)'
+                : '2-Column Compact Desktop Dashboard',
+            child: InkWell(
+              onTap: onToggleThreeColumn,
+              borderRadius: BorderRadius.circular(10),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 6,
+                ),
+                decoration: BoxDecoration(
+                  color: threeColumnEnabled
+                      ? EvalColors.accentSoft
+                      : EvalColors.background,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: threeColumnEnabled
+                        ? EvalColors.accent.withAlpha(125)
+                        : EvalColors.border,
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      threeColumnEnabled
+                          ? Icons.view_column_rounded
+                          : Icons.view_agenda_rounded,
+                      size: 13,
+                      color: threeColumnEnabled
+                          ? EvalColors.accent
+                          : EvalColors.textMuted,
+                    ),
+                    const SizedBox(width: 7),
+                    Expanded(
+                      child: Text(
+                        threeColumnEnabled ? 'DECK: 3-COL' : 'DECK: 2-COL',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: EvalTheme.monoStyle(
+                          fontSize: 9,
+                          fontWeight: FontWeight.w700,
+                          color: threeColumnEnabled
+                              ? EvalColors.textPrimary
+                              : EvalColors.textMuted,
+                          letterSpacing: 1.0,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
             decoration: BoxDecoration(
@@ -708,6 +788,55 @@ class _DesktopNavSidebar extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _EvalBrandMark extends StatelessWidget {
+  const _EvalBrandMark({
+    required this.size,
+    required this.isPlaying,
+  });
+
+  final double size;
+  final bool isPlaying;
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 220),
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(size * 0.28),
+        boxShadow: isPlaying
+            ? [
+                BoxShadow(
+                  color: EvalColors.accent.withAlpha(95),
+                  blurRadius: 10,
+                  spreadRadius: 0.5,
+                ),
+              ]
+            : null,
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(size * 0.28),
+        child: Image.asset(
+          'assets/images/evalaudio_logo.png',
+          width: size,
+          height: size,
+          fit: BoxFit.cover,
+          errorBuilder: (_, _, _) => Container(
+            color: const Color(0xFF15191D),
+            alignment: Alignment.center,
+            child: Icon(
+              Icons.graphic_eq_rounded,
+              size: size * 0.6,
+              color: isPlaying ? EvalColors.accent : EvalColors.textSecondary,
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -836,6 +965,13 @@ class _MiniPlayerBar extends StatelessWidget {
   final VoidCallback onOpenFullscreenLyrics;
   final bool compact;
 
+  String _fmtDuration(Duration d) {
+    final total = d.inSeconds;
+    final mins = (total ~/ 60).toString().padLeft(2, '0');
+    final secs = (total % 60).toString().padLeft(2, '0');
+    return '$mins:$secs';
+  }
+
   @override
   Widget build(BuildContext context) {
     final track = state.currentTrack;
@@ -847,6 +983,10 @@ class _MiniPlayerBar extends StatelessWidget {
     final progressColor =
         (track?.isLossless ?? false) ? EvalColors.hiResGold : EvalColors.accent;
     final ambient = AmbientSurfaceScope.maybeOf(context);
+    final totalMs = state.duration.inMilliseconds;
+    final canSeek = state.hasTrack &&
+        totalMs > 0 &&
+        !(track?.isRemoteStream ?? false);
 
     return Container(
       decoration: BoxDecoration(
@@ -862,16 +1002,12 @@ class _MiniPlayerBar extends StatelessWidget {
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          LinearProgressIndicator(
-            value: state.progress,
-            minHeight: 2.5,
-            backgroundColor: EvalColors.background,
-            color: progressColor,
-          ),
           Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: compact ? 10 : 14,
-              vertical: compact ? 7 : 9,
+            padding: EdgeInsets.fromLTRB(
+              compact ? 10 : 14,
+              compact ? 8 : 10,
+              compact ? 10 : 14,
+              compact ? 4 : 6,
             ),
             child: Row(
               children: [
@@ -887,18 +1023,22 @@ class _MiniPlayerBar extends StatelessWidget {
                           decoration: BoxDecoration(
                             color: EvalColors.background,
                             borderRadius: BorderRadius.circular(9),
-                            border: Border.all(color: EvalColors.border),
+                            border: hasCover
+                                ? null
+                                : Border.all(color: EvalColors.border),
                           ),
-                          clipBehavior: Clip.antiAlias,
-                          child: hasCover
-                              ? Image.file(File(coverPath), fit: BoxFit.cover)
-                              : Icon(
-                                  Icons.album_rounded,
-                                  size: 20,
-                                  color: state.isPlaying
-                                      ? EvalColors.accent
-                                      : EvalColors.textMuted,
-                                ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(9),
+                            child: hasCover
+                                ? Image.file(File(coverPath), fit: BoxFit.cover)
+                                : Icon(
+                                    Icons.album_rounded,
+                                    size: 20,
+                                    color: state.isPlaying
+                                        ? EvalColors.accent
+                                        : EvalColors.textMuted,
+                                  ),
+                          ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
@@ -1021,6 +1161,71 @@ class _MiniPlayerBar extends StatelessWidget {
               ],
             ),
           ),
+          // Clean bottom track time & seekable progress bar
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              compact ? 10 : 14,
+              0,
+              compact ? 10 : 14,
+              compact ? 7 : 9,
+            ),
+            child: Row(
+              children: [
+                Text(
+                  _fmtDuration(state.position),
+                  style: EvalTheme.monoStyle(
+                    fontSize: 9.5,
+                    fontWeight: FontWeight.w700,
+                    color: state.isPlaying
+                        ? progressColor
+                        : EvalColors.textSecondary,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      void seekAtDx(double dx) {
+                        if (!canSeek || constraints.maxWidth <= 0) return;
+                        final ratio =
+                            (dx / constraints.maxWidth).clamp(0.0, 1.0);
+                        controller.seek(
+                          Duration(milliseconds: (ratio * totalMs).round()),
+                        );
+                      }
+
+                      return GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTapDown: (d) => seekAtDx(d.localPosition.dx),
+                        onHorizontalDragUpdate: (d) =>
+                            seekAtDx(d.localPosition.dx),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 5),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(999),
+                            child: LinearProgressIndicator(
+                              value: state.progress,
+                              minHeight: 3.5,
+                              backgroundColor: Colors.white.withAlpha(24),
+                              color: progressColor,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  totalMs > 0 ? _fmtDuration(state.duration) : 'LIVE',
+                  style: EvalTheme.monoStyle(
+                    fontSize: 9.5,
+                    color: EvalColors.textMuted,
+                  ),
+                ),
+              ],
+            ),
+          ),
         ],
       ),
     );
@@ -1057,15 +1262,7 @@ class _MobileTopBar extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Container(
-                  width: 8,
-                  height: 8,
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color:
-                        isPlaying ? EvalColors.accent : EvalColors.textMuted,
-                  ),
-                ),
+                _EvalBrandMark(size: 22, isPlaying: isPlaying),
                 const SizedBox(width: 7),
                 Flexible(
                   child: Text(
@@ -1148,8 +1345,8 @@ class _MobileTopBar extends StatelessWidget {
             ),
           ),
         ),
-        const SizedBox(width: 6),
-        const CompactDotMatrixClock(showDate: false),
+        const SizedBox(width: 5),
+        const CompactDotMatrixClock(showDate: false, compact: true),
       ],
     );
   }
@@ -1444,48 +1641,163 @@ class _ErrorStrip extends StatelessWidget {
   }
 }
 
-class _DesktopNowPlayingStage extends StatelessWidget {
-  const _DesktopNowPlayingStage({
-    required this.companionSwitcher,
-    required this.companionPanel,
+class _CenterQueueTabBar extends StatelessWidget {
+  const _CenterQueueTabBar({
+    required this.activeTab,
+    required this.onTabSelected,
   });
 
-  final Widget companionSwitcher;
-  final Widget companionPanel;
+  final StageCompanionTab activeTab;
+  final ValueChanged<StageCompanionTab> onTabSelected;
 
   @override
   Widget build(BuildContext context) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Expanded(
-          flex: 5,
-          child: SingleChildScrollView(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: const [
-                NowPlayingCard(compact: false),
-                SizedBox(height: 14),
-                TransportCard(),
-                SizedBox(height: 14),
-                AudioSpecsCard(),
-              ],
-            ),
-          ),
+    final ambient = AmbientSurfaceScope.maybeOf(context);
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: ambient?.chromeFill() ?? EvalColors.surface,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: ambient?.borderColor() ?? EvalColors.border,
         ),
-        const SizedBox(width: 16),
-        Expanded(
-          flex: 5,
-          child: Column(
+      ),
+      child: Row(
+        children: [
+          _TabSegment(
+            icon: Icons.library_music_rounded,
+            label: 'LIBRARY',
+            selected: activeTab != StageCompanionTab.upNext,
+            onTap: () => onTabSelected(StageCompanionTab.library),
+          ),
+          _TabSegment(
+            icon: Icons.queue_music_rounded,
+            label: 'UP NEXT',
+            selected: activeTab == StageCompanionTab.upNext,
+            goldAccent: true,
+            onTap: () => onTabSelected(StageCompanionTab.upNext),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DesktopNowPlayingStage extends StatelessWidget {
+  const _DesktopNowPlayingStage({
+    required this.preferThreeColumn,
+    required this.companionSwitcher,
+    required this.companionPanel,
+    required this.centerQueueSwitcher,
+    required this.centerQueuePanel,
+    required this.onOpenAudioSettings,
+    required this.onFocusLibrary,
+  });
+
+  final bool preferThreeColumn;
+  final Widget companionSwitcher;
+  final Widget companionPanel;
+  final Widget centerQueueSwitcher;
+  final Widget centerQueuePanel;
+  final VoidCallback onOpenAudioSettings;
+  final VoidCallback onFocusLibrary;
+
+  /// Stage width threshold where the 3-Column Tech Glyph Matrix Dashboard
+  /// activates automatically (activates on 1280px+ Windows screens, collapses
+  /// smoothly to 2-Column on narrower desktop windows).
+  static const double threeColumnStageWidth = 920;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final useThreeColumn =
+            preferThreeColumn && constraints.maxWidth >= threeColumnStageWidth;
+
+        if (useThreeColumn) {
+          return Row(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              companionSwitcher,
-              const SizedBox(height: 12),
-              Expanded(child: companionPanel),
+              // LEFT COLUMN: Album Art / Vinyl Disc + Signal Path / DAC Info
+              Expanded(
+                flex: 29,
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const NowPlayingCard(
+                        compact: true,
+                        showSeekSection: false,
+                        dashboardLeftMode: true,
+                      ),
+                      const SizedBox(height: 12),
+                      SignalPathDacCard(
+                        onOpenAudioSettings: onOpenAudioSettings,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              // CENTER COLUMN: Large Red Waveform + Transport Controls + Queue
+              Expanded(
+                flex: 39,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const TransportCard(includeWaveform: true),
+                    const SizedBox(height: 12),
+                    centerQueueSwitcher,
+                    const SizedBox(height: 10),
+                    Expanded(child: centerQueuePanel),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              // RIGHT COLUMN: Always-Visible Synced Lyrics (Space Mono / Inter)
+              Expanded(
+                flex: 32,
+                child: LyricsCard(
+                  expandHeight: true,
+                  onOpenLibrary: onFocusLibrary,
+                ),
+              ),
             ],
-          ),
-        ),
-      ],
+          );
+        }
+
+        // 2-COLUMN COMPACT DESKTOP DASHBOARD
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(
+              flex: 5,
+              child: SingleChildScrollView(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: const [
+                    NowPlayingCard(compact: false),
+                    SizedBox(height: 14),
+                    TransportCard(),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              flex: 5,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  companionSwitcher,
+                  const SizedBox(height: 12),
+                  Expanded(child: companionPanel),
+                ],
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -1516,8 +1828,6 @@ class _MobileNowPlayingStage extends StatelessWidget {
           companionSwitcher,
           const SizedBox(height: 10),
           companionPanel,
-          const SizedBox(height: 10),
-          const AudioSpecsCard(),
         ],
       ),
     );

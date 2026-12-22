@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
 import 'package:eval_audio/core/library/local_scanner.dart';
+import 'package:eval_audio/core/settings/settings_store.dart';
 import 'package:path/path.dart' as p;
 
 const int kDefaultLanSyncPort = 48731;
@@ -254,17 +255,19 @@ class SyncManifest {
     required this.lyrics,
     required this.blockedVideoCount,
     this.resumeState,
+    this.sharedSettings,
   });
 
   factory SyncManifest.fromJson(Map<String, dynamic> json) {
     final rawTracks = (json['tracks'] as List<dynamic>? ?? const []);
     final rawLyrics = (json['lyrics'] as List<dynamic>? ?? const []);
     final rawResume = json['resumeState'];
+    final rawShared = json['sharedSettings'];
 
     return SyncManifest(
       deviceName: json['deviceName'] as String? ?? 'EvalAudio Host',
       platform: json['platform'] as String? ?? 'unknown',
-      appVersion: json['appVersion'] as String? ?? 'v0.8',
+      appVersion: json['appVersion'] as String? ?? 'v0.95',
       generatedAtMs: (json['generatedAtMs'] as num?)?.toInt() ?? 0,
       tracks: rawTracks
           .whereType<Map<String, dynamic>>()
@@ -278,6 +281,9 @@ class SyncManifest {
       resumeState: rawResume is Map<String, dynamic>
           ? SyncResumeState.fromJson(rawResume)
           : null,
+      sharedSettings: rawShared is Map<String, dynamic>
+          ? SharedSettingsDoc.fromJson(rawShared)
+          : null,
     );
   }
 
@@ -289,6 +295,7 @@ class SyncManifest {
   final List<SyncLyricsPayload> lyrics;
   final int blockedVideoCount;
   final SyncResumeState? resumeState;
+  final SharedSettingsDoc? sharedSettings;
 
   Map<String, dynamic> toJson() => {
         'deviceName': deviceName,
@@ -299,6 +306,7 @@ class SyncManifest {
         'lyrics': lyrics.map((l) => l.toJson()).toList(growable: false),
         'blockedVideoCount': blockedVideoCount,
         'resumeState': resumeState?.toJson(),
+        'sharedSettings': sharedSettings?.toJson(),
       };
 }
 
@@ -425,6 +433,7 @@ class LanSyncSummary {
     required this.skippedExistingFiles,
     required this.blockedVideoCount,
     required this.resumeApplied,
+    this.settingsBranchesMerged = 0,
     required this.elapsedMs,
   });
 
@@ -437,5 +446,6 @@ class LanSyncSummary {
   final int skippedExistingFiles;
   final int blockedVideoCount;
   final bool resumeApplied;
+  final int settingsBranchesMerged;
   final int elapsedMs;
 }

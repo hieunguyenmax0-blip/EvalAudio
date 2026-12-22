@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:eval_audio/core/audio/audio_engine.dart';
 import 'package:eval_audio/core/platform/platform_capabilities.dart';
+import 'package:eval_audio/core/settings/settings_store.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/features/settings/settings_models.dart';
@@ -1036,11 +1037,27 @@ class _AppearanceSection extends StatelessWidget {
             ),
             Text(
               'Preview: It was just two lovers...',
+              textAlign: state.lyricsAlignment == EvalLyricsAlignment.center
+                  ? TextAlign.center
+                  : TextAlign.left,
               style: TextStyle(
                 fontSize: 15 * state.lyricsFontScale,
                 fontWeight: FontWeight.w700,
                 color: EvalColors.textPrimary,
               ),
+            ),
+            const _SettingDivider(),
+            _SegmentedRow<EvalLyricsAlignment>(
+              title: 'Lyrics Margin & Alignment',
+              subtitle:
+                  'AUTO centers on narrow screens and aligns left with balanced margins on wide Desktop',
+              value: state.lyricsAlignment,
+              options: const [
+                (EvalLyricsAlignment.auto, 'AUTO'),
+                (EvalLyricsAlignment.left, 'LEFT'),
+                (EvalLyricsAlignment.center, 'CENTER'),
+              ],
+              onChanged: controller.setLyricsAlignment,
             ),
           ],
         ),
@@ -1527,16 +1544,83 @@ class _AboutAdvancedSection extends StatelessWidget {
         const _GroupHeading('EVALAUDIO ENGINE IDENTITY'),
         _SettingGroupCard(
           children: [
-            const _InfoBadgeRow(
-              icon: Icons.album_rounded,
-              title: 'EvalAudio — One Core, Adaptive Skins',
-              value: 'v0.95 (Build Local-First)',
+            Row(
+              children: [
+                Container(
+                  width: 54,
+                  height: 54,
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(14),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withAlpha(150),
+                        blurRadius: 12,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
+                  ),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: Image.asset(
+                      'assets/images/evalaudio_logo.png',
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => const ColoredBox(
+                        color: Color(0xFF15191D),
+                        child: Icon(
+                          Icons.album_rounded,
+                          color: EvalColors.accent,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'EVALAUDIO',
+                        style: EvalTheme.monoStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: EvalColors.textPrimary,
+                          letterSpacing: 2.2,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      const Text(
+                        'One Core, Adaptive Skins • Hi-Res Local-First Player',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: EvalColors.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        'v0.95 • Flutter + libmpv + SQLite WAL',
+                        style: EvalTheme.monoStyle(
+                          fontSize: 10,
+                          color: EvalColors.hiResGold,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
-            const SizedBox(height: 8),
+            const _SettingDivider(),
             _InfoBadgeRow(
               icon: Icons.developer_board_rounded,
-              title: 'Runtime Architecture',
-              value: 'Flutter + libmpv + SQLite WAL (${caps.platformBadge})',
+              title: 'Runtime Platform',
+              value: caps.platformBadge,
+            ),
+            const SizedBox(height: 8),
+            const _InfoBadgeRow(
+              icon: Icons.storage_rounded,
+              title: 'Settings Persistence',
+              value:
+                  'Schema v$kCurrentSettingsSchemaVersion • shared_settings + local_settings JSON',
             ),
           ],
         ),

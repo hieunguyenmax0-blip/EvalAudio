@@ -47,9 +47,11 @@ abstract final class InstrumentalDetector {
       return true;
     }
 
-    final combinedTitle = '${track.title} ${track.album}';
+    // Check only the track's own title (never the compilation/video album name,
+    // which often contains words like "OST", "Beat", or "Piano Mix" even when
+    // individual split tracks have vocals!).
     for (final pattern in _instrumentalTitlePatterns) {
-      if (pattern.hasMatch(combinedTitle)) {
+      if (pattern.hasMatch(track.title)) {
         return true;
       }
     }

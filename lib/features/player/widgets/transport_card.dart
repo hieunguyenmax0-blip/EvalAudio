@@ -1,6 +1,7 @@
 import 'package:eval_audio/core/audio/audio_engine.dart';
 import 'package:eval_audio/core/platform/platform_capabilities.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
+import 'package:eval_audio/features/player/widgets/now_playing_card.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
 import 'package:eval_audio/ui/widgets/nothing_hardware_slider.dart';
@@ -9,7 +10,14 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 class TransportCard extends ConsumerStatefulWidget {
-  const TransportCard({super.key});
+  const TransportCard({
+    super.key,
+    this.includeWaveform = false,
+  });
+
+  /// When true (Windows 3-Column Center Deck), renders the large interactive
+  /// Red Dot-Matrix Waveform directly above the transport controls.
+  final bool includeWaveform;
 
   @override
   ConsumerState<TransportCard> createState() => _TransportCardState();
@@ -106,8 +114,15 @@ class _TransportCardState extends ConsumerState<TransportCard> {
             : EvalColors.border);
 
     return BentoCard(
-      label: state.isShuffle ? 'Transport • Smart Shuffle' : 'Transport & Gain',
+      label: widget.includeWaveform
+          ? (state.isShuffle
+              ? 'Waveform & Deck • Smart Shuffle'
+              : 'Waveform & Transport')
+          : (state.isShuffle
+              ? 'Transport • Smart Shuffle'
+              : 'Transport & Gain'),
       isActive: state.isPlaying,
+      padding: EdgeInsets.all(widget.includeWaveform ? 15 : 18),
       trailing: AnimatedSwitcher(
         duration: const Duration(milliseconds: 180),
         child: Text(
@@ -125,6 +140,15 @@ class _TransportCardState extends ConsumerState<TransportCard> {
       ),
       child: Column(
         children: [
+          if (widget.includeWaveform) ...[
+            NowPlayingSeekWaveform(
+              state: state,
+              controller: controller,
+              waveformHeight: 56,
+              waveformRows: 7,
+            ),
+            const SizedBox(height: 12),
+          ],
           // Symmetrical 5-button hardware transport row
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceEvenly,
@@ -163,7 +187,7 @@ class _TransportCardState extends ConsumerState<TransportCard> {
               ),
             ],
           ),
-          const SizedBox(height: 16),
+          SizedBox(height: widget.includeWaveform ? 12 : 16),
           // Unified Nothing OS 2-in-1 Volume <-> Speed Morph Pod
           AnimatedContainer(
             duration: const Duration(milliseconds: 280),
@@ -331,7 +355,7 @@ class _TransportCardState extends ConsumerState<TransportCard> {
               ),
             ),
           ),
-          const SizedBox(height: 12),
+          SizedBox(height: widget.includeWaveform ? 10 : 12),
           Wrap(
             spacing: 8,
             runSpacing: 8,

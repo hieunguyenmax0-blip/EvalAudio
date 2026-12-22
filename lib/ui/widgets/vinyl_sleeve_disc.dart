@@ -622,20 +622,34 @@ class _SleeveFallbackJacket extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Container(
-                  width: 44,
-                  height: 44,
+                  width: 58,
+                  height: 58,
                   decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    color: EvalColors.surfaceElevated,
-                    border: Border.all(
-                      color: isPlaying ? accent : EvalColors.borderActive,
-                      width: 1.5,
-                    ),
+                    borderRadius: BorderRadius.circular(14),
+                    boxShadow: [
+                      BoxShadow(
+                        color: isPlaying
+                            ? accent.withAlpha(65)
+                            : Colors.black.withAlpha(110),
+                        blurRadius: 12,
+                      ),
+                    ],
                   ),
-                  child: Icon(
-                    Icons.album_rounded,
-                    size: 22,
-                    color: isPlaying ? accent : EvalColors.textSecondary,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(14),
+                    child: Image.asset(
+                      'assets/images/evalaudio_logo.png',
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, _, _) => Container(
+                        color: EvalColors.surfaceElevated,
+                        alignment: Alignment.center,
+                        child: Icon(
+                          Icons.album_rounded,
+                          size: 24,
+                          color: isPlaying ? accent : EvalColors.textSecondary,
+                        ),
+                      ),
+                    ),
                   ),
                 ),
                 const SizedBox(height: 8),

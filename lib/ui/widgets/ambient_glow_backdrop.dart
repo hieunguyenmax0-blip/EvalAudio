@@ -32,12 +32,12 @@ class AmbientSurfaceScope extends InheritedWidget {
       return pureOledBlack ? const Color(0xFF070709) : EvalColors.surface;
     }
     final tintedBase = Color.lerp(
-          const Color(0xFF0B0C10),
+          EvalColors.surface,
           palette.bottomWash,
-          0.36,
+          0.34,
         ) ??
-        const Color(0xFF0B0C10);
-    return tintedBase.withAlpha(hero ? 104 : 138);
+        EvalColors.surface;
+    return tintedBase.withAlpha(hero ? 114 : 150);
   }
 
   /// Translucent chrome surface for desktop sidebar, mini-player & bottom nav.
@@ -46,19 +46,19 @@ class AmbientSurfaceScope extends InheritedWidget {
       return pureOledBlack ? const Color(0xFF050507) : EvalColors.surface;
     }
     final tintedBase = Color.lerp(
-          const Color(0xFF0A0B0E),
+          EvalColors.surface,
           palette.bottomWash,
-          0.32,
+          0.30,
         ) ??
-        const Color(0xFF0A0B0E);
-    return tintedBase.withAlpha(156);
+        EvalColors.surface;
+    return tintedBase.withAlpha(168);
   }
 
   /// Luminous hairline border that catches the cover's ambient tint cleanly.
   Color borderColor({bool isActive = false}) {
     if (!enabled) {
       return isActive
-          ? EvalColors.accent.withAlpha(115)
+          ? EvalColors.accent.withAlpha(120)
           : (pureOledBlack ? const Color(0xFF1A1A1E) : EvalColors.border);
     }
     if (isActive) {
@@ -67,12 +67,12 @@ class AmbientSurfaceScope extends InheritedWidget {
     return Colors.white.withAlpha(30);
   }
 
-  /// Subtle dot-grid color that shimmers delicately over the blurred cover art.
+  /// Subtle dot-grid color that shimmers delicately over Matte Charcoal or blurred cover art.
   Color dotGridColor() {
     if (!enabled) {
-      return pureOledBlack ? const Color(0xFF0F0F12) : const Color(0xFF19191C);
+      return pureOledBlack ? const Color(0xFF101014) : EvalColors.dotMatrix;
     }
-    return Colors.white.withAlpha(17);
+    return Colors.white.withAlpha(18);
   }
 
   @override

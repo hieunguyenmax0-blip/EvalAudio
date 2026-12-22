@@ -22,13 +22,13 @@ enum EvalThemeSurfaceMode {
 extension EvalThemeSurfaceModeLabel on EvalThemeSurfaceMode {
   String get title => switch (this) {
         EvalThemeSurfaceMode.ambientBlur => 'Ambient Cover Blur',
-        EvalThemeSurfaceMode.nothingDark => 'Nothing Dark (#0D0D0D)',
+        EvalThemeSurfaceMode.nothingDark => 'Matte Charcoal (#181A1B)',
         EvalThemeSurfaceMode.oledBlack => 'Pure OLED Black (#000000)',
       };
 
   String get shortLabel => switch (this) {
         EvalThemeSurfaceMode.ambientBlur => 'AMBIENT BLUR',
-        EvalThemeSurfaceMode.nothingDark => 'NOTHING DARK',
+        EvalThemeSurfaceMode.nothingDark => 'CHARCOAL',
         EvalThemeSurfaceMode.oledBlack => 'OLED BLACK',
       };
 }
@@ -51,6 +51,21 @@ extension EvalAlbumArtStyleLabel on EvalAlbumArtStyle {
         EvalAlbumArtStyle.vinylDisc => 'VINYL DISC',
         EvalAlbumArtStyle.staticCover => 'STATIC ART',
         EvalAlbumArtStyle.minimal => 'MINIMAL',
+      };
+}
+
+/// Lyrics text alignment mode (`auto` adapts cleanly between wide & narrow views).
+enum EvalLyricsAlignment {
+  auto,
+  left,
+  center,
+}
+
+extension EvalLyricsAlignmentLabel on EvalLyricsAlignment {
+  String get shortLabel => switch (this) {
+        EvalLyricsAlignment.auto => 'AUTO',
+        EvalLyricsAlignment.left => 'LEFT',
+        EvalLyricsAlignment.center => 'CENTER',
       };
 }
 

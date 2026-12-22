@@ -5,6 +5,7 @@ import 'dart:math';
 
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
+import 'package:eval_audio/core/settings/settings_store.dart';
 import 'package:eval_audio/core/sync/sync_models.dart';
 import 'package:path/path.dart' as p;
 
@@ -18,10 +19,13 @@ const String kResumeUpdatedAtMsSetting = 'sync_resume_updated_at_ms';
 class LanSyncServer {
   LanSyncServer({
     required LibraryRepository repository,
+    SettingsStore? settingsStore,
     this.onHostDataChanged,
-  }) : _repository = repository;
+  })  : _repository = repository,
+        _settingsStore = settingsStore;
 
   final LibraryRepository _repository;
+  final SettingsStore? _settingsStore;
   final Future<void> Function()? onHostDataChanged;
 
   HttpServer? _server;
@@ -193,15 +197,19 @@ class LanSyncServer {
     }
 
     final resumeState = await _readResumeState();
+    final sharedSettings = _settingsStore != null
+        ? await _settingsStore.loadShared()
+        : null;
     final manifest = SyncManifest(
       deviceName: _hostInfo?.deviceName ?? 'EvalAudio Host',
       platform: Platform.operatingSystem,
-      appVersion: 'v0.8',
+      appVersion: 'v0.95',
       generatedAtMs: DateTime.now().toUtc().millisecondsSinceEpoch,
       tracks: trackPayloads,
       lyrics: lyricPayloads,
       blockedVideoCount: blockedVideoCount,
       resumeState: resumeState,
+      sharedSettings: sharedSettings,
     );
 
     _lastActivity =
@@ -230,6 +238,7 @@ class LanSyncServer {
         .map(SyncLyricsPayload.fromJson)
         .toList(growable: false);
     final rawResume = decoded['resumeState'];
+    final rawSharedSettings = decoded['sharedSettings'];
 
     final localTracks = await _repository.getAllTracks();
     final localByKey = <String, AudioTrack>{
@@ -302,9 +311,25 @@ class LanSyncServer {
       }
     }
 
-    if (tracksToUpsert.isNotEmpty || mergedLyricsCount > 0 || resumeUpdated) {
+    // Per-branch ISO-8601 UTC merge for `shared_settings.json` (never touches
+    // this device's `local_settings.json` hardware config!).
+    var mergedSettingsBranches = 0;
+    if (_settingsStore != null && rawSharedSettings is Map<String, dynamic>) {
+      final incomingShared = SharedSettingsDoc.fromJson(rawSharedSettings);
+      final currentShared = await _settingsStore.loadShared();
+      final result = currentShared.mergeWith(incomingShared);
+      if (result.branchesFromRemote > 0) {
+        await _settingsStore.saveShared(result.merged);
+        mergedSettingsBranches = result.branchesFromRemote;
+      }
+    }
+
+    if (tracksToUpsert.isNotEmpty ||
+        mergedLyricsCount > 0 ||
+        resumeUpdated ||
+        mergedSettingsBranches > 0) {
       _lastActivity =
-          'Merged ${tracksToUpsert.length} track edits & $mergedLyricsCount lyrics from client';
+          'Merged ${tracksToUpsert.length} track edits, $mergedLyricsCount lyrics & $mergedSettingsBranches shared setting branches';
       if (onHostDataChanged != null) {
         await onHostDataChanged!();
       }
@@ -315,6 +340,7 @@ class LanSyncServer {
       'mergedTracks': tracksToUpsert.length,
       'mergedLyrics': mergedLyricsCount,
       'resumeUpdated': resumeUpdated,
+      'mergedSettingsBranches': mergedSettingsBranches,
     });
   }
 

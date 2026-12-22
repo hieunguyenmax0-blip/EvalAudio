@@ -6,6 +6,7 @@ import 'package:eval_audio/features/library/track_action_menu.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
+import 'package:eval_audio/ui/widgets/ambient_glow_backdrop.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -248,41 +249,54 @@ class _AlbumsLibraryViewState extends ConsumerState<AlbumsLibraryView> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Container(
-            padding: const EdgeInsets.all(14),
-            decoration: BoxDecoration(
-              color: EvalColors.background,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: EvalColors.border),
-            ),
-            child: Row(
-              children: [
-                Container(
-                  width: 96,
-                  height: 96,
-                  decoration: BoxDecoration(
-                    color: EvalColors.surface,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: album.hasLossless
-                          ? EvalColors.hiResGold.withAlpha(140)
-                          : EvalColors.borderActive,
-                    ),
+          Builder(
+            builder: (ctx) {
+              final ambient = AmbientSurfaceScope.maybeOf(ctx);
+              return Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: ambient?.enabled == true
+                      ? Colors.black.withAlpha(78)
+                      : EvalColors.background,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: ambient?.borderColor() ?? EvalColors.border,
                   ),
-                  clipBehavior: Clip.antiAlias,
-                  child: hasCover
-                      ? Image.file(File(coverPath), fit: BoxFit.cover)
-                      : const Icon(
-                          Icons.album_rounded,
-                          size: 40,
-                          color: EvalColors.textMuted,
-                        ),
                 ),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
+                child: Row(
+                  children: [
+                    Container(
+                      width: 96,
+                      height: 96,
+                      decoration: BoxDecoration(
+                        color: EvalColors.surface,
+                        borderRadius: BorderRadius.circular(14),
+                        boxShadow: [
+                          BoxShadow(
+                            color: Colors.black.withAlpha(145),
+                            blurRadius: 14,
+                            offset: const Offset(0, 4),
+                          ),
+                        ],
+                      ),
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(14),
+                        child: hasCover
+                            ? Image.file(File(coverPath), fit: BoxFit.cover)
+                            : const Center(
+                                child: Icon(
+                                  Icons.album_rounded,
+                                  size: 40,
+                                  color: EvalColors.textMuted,
+                                ),
+                              ),
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
                       Text(
                         album.name,
                         maxLines: 2,
@@ -433,8 +447,10 @@ class _AlbumsLibraryViewState extends ConsumerState<AlbumsLibraryView> {
                     ],
                   ),
                 ),
-              ],
-            ),
+                  ],
+                ),
+              );
+            },
           ),
           const SizedBox(height: 12),
           Expanded(
@@ -570,6 +586,7 @@ class _AlbumGridCard extends StatelessWidget {
         !coverPath.startsWith('http') &&
         File(coverPath).existsSync();
 
+    final ambient = AmbientSurfaceScope.maybeOf(context);
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(16),
@@ -577,12 +594,16 @@ class _AlbumGridCard extends StatelessWidget {
         duration: const Duration(milliseconds: 180),
         padding: const EdgeInsets.all(10),
         decoration: BoxDecoration(
-          color: isActive ? EvalColors.accentSoft : EvalColors.background,
+          color: isActive
+              ? EvalColors.accentSoft
+              : (ambient?.enabled == true
+                  ? Colors.black.withAlpha(72)
+                  : EvalColors.background),
           borderRadius: BorderRadius.circular(16),
           border: Border.all(
             color: isActive
                 ? EvalColors.accent.withAlpha(165)
-                : EvalColors.border,
+                : (ambient?.borderColor() ?? EvalColors.border),
           ),
         ),
         child: Column(
@@ -596,18 +617,26 @@ class _AlbumGridCard extends StatelessWidget {
                     decoration: BoxDecoration(
                       color: EvalColors.surface,
                       borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: EvalColors.border),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withAlpha(125),
+                          blurRadius: 10,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
                     ),
-                    clipBehavior: Clip.antiAlias,
-                    child: hasCover
-                        ? Image.file(File(coverPath), fit: BoxFit.cover)
-                        : const Center(
-                            child: Icon(
-                              Icons.album_rounded,
-                              size: 40,
-                              color: EvalColors.textMuted,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: hasCover
+                          ? Image.file(File(coverPath), fit: BoxFit.cover)
+                          : const Center(
+                              child: Icon(
+                                Icons.album_rounded,
+                                size: 40,
+                                color: EvalColors.textMuted,
+                              ),
                             ),
-                          ),
+                    ),
                   ),
                   if (album.hasLossless)
                     Positioned(
@@ -619,10 +648,11 @@ class _AlbumGridCard extends StatelessWidget {
                           vertical: 2,
                         ),
                         decoration: BoxDecoration(
-                          color: EvalColors.background.withAlpha(215),
+                          color: Colors.black.withAlpha(160),
                           borderRadius: BorderRadius.circular(5),
                           border: Border.all(
-                            color: EvalColors.hiResGold.withAlpha(155),
+                            color: Colors.white.withAlpha(28),
+                            width: 0.8,
                           ),
                         ),
                         child: Text(

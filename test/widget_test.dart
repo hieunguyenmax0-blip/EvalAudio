@@ -9,13 +9,16 @@ import 'package:eval_audio/core/audio/smart_shuffle.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
 import 'package:eval_audio/core/library/local_scanner.dart';
+import 'package:eval_audio/core/lyrics/auto_lyrics_aligner.dart';
 import 'package:eval_audio/core/lyrics/instrumental_detector.dart';
 import 'package:eval_audio/core/lyrics/lrc_parser.dart';
+import 'package:eval_audio/core/lyrics/lyrics_service.dart';
 import 'package:eval_audio/core/lyrics/netease_lyrics_provider.dart';
 import 'package:eval_audio/core/metadata/filename_cleaner.dart';
 import 'package:eval_audio/core/metadata/metadata_lookup_service.dart';
 import 'package:eval_audio/core/platform/android_media_bridge.dart';
 import 'package:eval_audio/core/platform/platform_capabilities.dart';
+import 'package:eval_audio/core/settings/settings_store.dart';
 import 'package:eval_audio/core/splitter/ffmpeg_splitter_service.dart';
 import 'package:eval_audio/core/splitter/timestamp_parser.dart';
 import 'package:eval_audio/core/sync/lan_sync_client.dart';
@@ -683,7 +686,7 @@ void main() {
     expect(state.currentTrack?.genre, 'Classical');
   });
 
-  testWidgets('Lyrics tab displays synced lyrics panel cleanly',
+  testWidgets('Desktop 3-Column Tech Glyph Dashboard & 2-Column Lyrics tab render cleanly',
       (WidgetTester tester) async {
     tester.view.physicalSize = const Size(1280, 800);
     tester.view.devicePixelRatio = 1.0;
@@ -705,9 +708,20 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('DISCOVER'), findsNothing);
+    // 3-Column Windows Dashboard: Left Deck + Signal Path DAC, Center Waveform + Transport, Right Always-Visible Lyrics!
+    expect(find.text('DECK'), findsOneWidget);
+    expect(find.text('SIGNAL PATH • DAC'), findsOneWidget);
+    expect(find.text('WAVEFORM & TRANSPORT'), findsOneWidget);
+    expect(find.text('SYNCED LYRICS'), findsOneWidget);
+    expect(find.text('NO TRACK PLAYING'), findsOneWidget);
+
+    // Toggle to 2-Column Compact Desktop via Sidebar -> LYRICS tab works cleanly.
+    await tester.tap(find.text('DECK: 3-COL'));
+    await tester.pumpAndSettle();
+    expect(find.text('DECK: 2-COL'), findsOneWidget);
+
     await tester.tap(find.text('LYRICS'));
     await tester.pumpAndSettle();
-
     expect(find.text('SYNCED LYRICS'), findsOneWidget);
     expect(find.text('NO TRACK PLAYING'), findsOneWidget);
   });
@@ -965,7 +979,9 @@ void main() {
     await controller.setPlaybackRate(1.75);
     expect(container.read(playerControllerProvider).playbackRate, 1.75);
     expect(fakeEngine.playbackRate, 1.75);
-    expect(await repo.getSetting('playback_rate'), '1.75');
+    final persistedShared =
+        await container.read(settingsStoreProvider).loadShared();
+    expect(persistedShared.playback.playbackRate, 1.75);
 
     // Out-of-bounds speeds clamp cleanly to [0.5, 3.0].
     await controller.setPlaybackRate(5.0);
@@ -1065,12 +1081,15 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    // Android Mobile shows LIBRARY & LYRICS, hides desktop-only SPLIT & WASAPI.
+    // Android Mobile shows LIBRARY & LYRICS, hides desktop-only SPLIT & WASAPI,
+    // and displays the inline Signal Path strip + Interactive Red Waveform.
     expect(find.text('LIBRARY'), findsOneWidget);
     expect(find.text('LYRICS'), findsOneWidget);
     expect(find.text('SPLIT'), findsNothing);
     expect(find.textContaining('WASAPI'), findsNothing);
     expect(find.text('BG AUDIO: ON'), findsOneWidget);
+    expect(find.textContaining('AUDIOTRACK'), findsOneWidget);
+    expect(find.byType(DotMatrixWaveform), findsOneWidget);
   });
 
   test('Android MediaSession bridge syncs playback & handles lockscreen/ducking',
@@ -1809,7 +1828,13 @@ void main() {
 
     expect(find.byType(FullscreenLyricsScreen), findsOneWidget);
     expect(find.text('IMMERSIVE LYRICS'), findsOneWidget);
-    expect(find.text('It was just two lovers'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(FullscreenLyricsScreen),
+        matching: find.text('It was just two lovers'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('GLOW'), findsOneWidget);
 
     // Toggle GLOW -> FLAT inside Fullscreen Lyrics
@@ -1891,7 +1916,8 @@ void main() {
     expect(s.ambientGlowEnabled, isFalse);
 
     final backupJson = controller.exportBackupJson();
-    expect(backupJson, contains('evalaudio_backup_v1'));
+    expect(backupJson, contains('evalaudio_backup_v2'));
+    expect(backupJson, contains('"schema_version": 2'));
     expect(backupJson, contains(pl.name));
 
     // Reset all settings to factory defaults, then import backup back.
@@ -2011,6 +2037,274 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Wi-Fi Only Sync & Cover Downloads'), findsOneWidget);
     expect(find.text('Background Playback Protection'), findsOneWidget);
+  });
+
+  test(
+      'Split Studio -> Lyrics fixes: zero-based PTS args, placeholder guard, album-safe instrumental check & cache clear on tag edit',
+      () async {
+    // 1. FFmpeg cut args always reset timestamps to 00:00 + faststart for M4A.
+    final args = FfmpegSplitterService.buildCutArgs(
+      sourcePath: r'C:\Videos\Mix.mp4',
+      outputPath: r'C:\Videos\Mix\02 - Golden Hour.m4a',
+      start: const Duration(minutes: 4, seconds: 15),
+      duration: const Duration(minutes: 3, seconds: 29),
+      extension: 'm4a',
+      canStreamCopy: true,
+      title: 'Golden Hour',
+      artist: 'JVKE',
+      album: 'Late Night Piano Beat Mix',
+      trackNumber: 2,
+      totalTracks: 5,
+    );
+    expect(args, containsAllInOrder(['-avoid_negative_ts', 'make_zero']));
+    expect(args, contains('-start_at_zero'));
+    expect(args, containsAllInOrder(['-movflags', '+faststart']));
+
+    // 2. Placeholder titles ("Track 01") never auto-fetch garbage lyrics.
+    expect(LyricsService.isPlaceholderTitle('Track 01'), isTrue);
+    expect(LyricsService.isPlaceholderTitle('Chapter 3'), isTrue);
+    expect(LyricsService.isPlaceholderTitle('Golden Hour'), isFalse);
+
+    // 3. Compilation video album names containing "Piano / Beat" do NOT falsely
+    // flag vocal split tracks as Instrumental!
+    const splitVocalTrack = AudioTrack(
+      id: 'split_1',
+      path: r'C:\Videos\Mix\01 - JVKE - Golden Hour.m4a',
+      title: '01 - JVKE - Golden Hour (Official MV)',
+      artist: 'Unknown Artist',
+      album: 'Chill Piano Beat Vocal Mix',
+      extension: 'M4A',
+    );
+    expect(InstrumentalDetector.isLikelyInstrumental(splitVocalTrack), isFalse);
+
+    final pair = LyricsService.extractCleanQueryPair(splitVocalTrack);
+    expect(pair.artist, 'JVKE');
+    expect(pair.title, 'Golden Hour');
+    expect(pair.hasKnownArtist, isTrue);
+
+    // 4. Editing Track Title/Artist clears stale cached lyrics in SQLite!
+    final fakeEngine = FakeAudioEngine();
+    final repo = SqliteLibraryRepository.inMemory();
+    final container = ProviderContainer(
+      overrides: [
+        audioEngineProvider.overrideWithValue(fakeEngine),
+        libraryRepositoryProvider.overrideWithValue(repo),
+      ],
+    );
+    addTearDown(container.dispose);
+
+    final controller = container.read(playerControllerProvider.notifier);
+    const placeholderTrack = AudioTrack(
+      id: 'split_placeholder',
+      path: r'C:\Videos\Mix\01 - Track 01.m4a',
+      title: 'Track 01',
+      artist: 'Unknown Artist',
+      album: 'Mix',
+      extension: 'M4A',
+    );
+    await controller.loadTracks(const [placeholderTrack]);
+    await repo.saveCachedLyrics(
+      trackId: 'split_placeholder',
+      rawLrc: '[00:00.00]Wrong stale lyrics',
+      sourceLabel: 'LRCLIB',
+      isSynced: true,
+    );
+    expect(await repo.getCachedLyrics('split_placeholder'), isNotNull);
+
+    await controller.updateTrackMetadata(
+      placeholderTrack.copyWith(title: 'Golden Hour', artist: 'JVKE'),
+    );
+    expect(await repo.getCachedLyrics('split_placeholder'), isNull);
+
+    // 5. MV intro offset (4:07 MV vs 3:52 studio = 15s intro) aligns in 1 tap!
+    final lyricsSvc = LyricsService(repository: repo);
+    addTearDown(lyricsSvc.dispose);
+    final studioLyrics = LrcParser.parse(
+      '[00:05.00]First line\n[00:12.00]Second line',
+      sourceLabel: 'LRCLIB SYNCED',
+    );
+    final aligned = await lyricsSvc.alignLineToPosition(
+      trackId: 'mv_track',
+      current: studioLyrics,
+      line: studioLyrics.lines.first,
+      position: const Duration(seconds: 20), // 15s MV intro!
+    );
+    expect(aligned.offsetMs, -15000);
+    expect(aligned.activeLineIndexAt(const Duration(seconds: 10)), -1);
+    expect(aligned.activeLineIndexAt(const Duration(seconds: 20)), 0);
+    expect(aligned.activeLineIndexAt(const Duration(seconds: 27)), 1);
+
+    // 6. Cross-provider duration match prefers closer MV version (4:07 vs 3:52).
+    final studioMatch = (
+      lyrics: LrcParser.parse('[00:05.00]Studio', sourceLabel: 'LRCLIB SYNCED'),
+      durationSec: 232, // 3:52
+    );
+    final mvMatch = (
+      lyrics: LrcParser.parse('[00:20.00]MV', sourceLabel: 'NETEASE SYNCED'),
+      durationSec: 247, // 4:07
+    );
+    final chosen = LyricsService.pickBestCrossProviderMatch(
+      lrclib: studioMatch,
+      netease: mvMatch,
+      targetDurationSec: 247,
+    );
+    expect(chosen?.lyrics.sourceLabel, 'NETEASE SYNCED');
+
+    // 7. FFmpeg leading-silence auto-aligner detects silent MV intro but ignores outro.
+    const introStderr = '''
+[silencedetect @ 000] silence_start: 0
+[silencedetect @ 000] silence_end: 14.5 | silence_duration: 14.5
+''';
+    final introSec = AutoLyricsAligner.parseLeadingSilenceEndSeconds(introStderr);
+    expect(introSec, closeTo(14.5, 0.01));
+    expect(
+      AutoLyricsAligner.computeSafeIntroOffsetMs(
+        leadingSilenceSec: introSec,
+        durationDeltaSec: 15,
+      ),
+      -14500,
+    );
+
+    const outroOnlyStderr = '''
+[silencedetect @ 000] silence_start: 232.0
+[silencedetect @ 000] silence_end: 247.0 | silence_duration: 15.0
+''';
+    expect(
+      AutoLyricsAligner.parseLeadingSilenceEndSeconds(outroOnlyStderr),
+      0.0,
+    );
+  });
+
+  test(
+      '3 Settings Rules: dual physical JSON files, per-branch UTC LAN Sync merge & schema_version v1->v2 migration',
+      () async {
+    final prevOverrides = HttpOverrides.current;
+    HttpOverrides.global = null;
+    addTearDown(() => HttpOverrides.global = prevOverrides);
+
+    final tmpRoot = Directory.systemTemp.createTempSync('eval_settings_rules_');
+    addTearDown(() {
+      if (tmpRoot.existsSync()) tmpRoot.deleteSync(recursive: true);
+    });
+
+    final hostDir = p.join(tmpRoot.path, 'windows_host');
+    final clientDir = p.join(tmpRoot.path, 'android_client');
+    final hostStore = JsonFileSettingsStore(directoryPath: hostDir);
+    final clientStore = JsonFileSettingsStore(directoryPath: clientDir);
+
+    // Rule 3: Write a legacy v1 flat JSON file on disk -> loadShared auto-migrates to v2!
+    Directory(hostDir).createSync(recursive: true);
+    File(p.join(hostDir, JsonFileSettingsStore.kSharedFileName))
+        .writeAsStringSync('''
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-22T07:00:00.000Z",
+  "eqEnabled": true,
+  "eqPresetId": "bass_boost",
+  "eqBandsDb": [5.5, 4.5, 3.0, 1.0, 0.0, 0.0, 0.5, 1.0, 1.5, 1.0],
+  "themeSurfaceMode": "ambientBlur"
+}
+''');
+    final migratedHostShared = await hostStore.loadShared();
+    expect(migratedHostShared.schemaVersion, kCurrentSettingsSchemaVersion);
+    expect(migratedHostShared.dsp.eqEnabled, isTrue);
+    expect(migratedHostShared.dsp.eqPresetId, 'bass_boost');
+    expect(migratedHostShared.lyrics.lyricsAlignment, EvalLyricsAlignment.auto);
+
+    // Rule 1: Host has Windows-local WASAPI Exclusive ON; Client has Android-local Haptics OFF + OLED Black at T2.
+    final t1 = DateTime.utc(2026, 12, 22, 7, 10, 0);
+    final t2 = DateTime.utc(2026, 12, 22, 7, 20, 0);
+
+    await hostStore.saveShared(
+      migratedHostShared.copyWith(
+        dsp: migratedHostShared.dsp.copyWith(
+          updatedAtUtc: t2, // Windows edited EQ later!
+          eqEnabled: true,
+          eqPresetId: 'studio',
+        ),
+        appearance: migratedHostShared.appearance.copyWith(
+          updatedAtUtc: t1,
+          themeSurfaceMode: EvalThemeSurfaceMode.ambientBlur,
+        ),
+      ),
+    );
+    await hostStore.saveLocal(
+      LocalSettingsDoc(
+        updatedAtUtc: t2,
+        exclusiveAudio: true,
+        selectedAudioDeviceName: 'wasapi/fiio_k7',
+      ),
+    );
+
+    await clientStore.saveShared(
+      SharedSettingsDoc.defaults().copyWith(
+        dsp: SharedDspSettings(updatedAtUtc: t1, eqEnabled: false),
+        appearance: SharedAppearanceSettings(
+          updatedAtUtc: t2, // Android edited Appearance later!
+          themeSurfaceMode: EvalThemeSurfaceMode.oledBlack,
+          albumArtStyle: EvalAlbumArtStyle.staticCover,
+        ),
+      ),
+    );
+    await clientStore.saveLocal(
+      LocalSettingsDoc(
+        updatedAtUtc: t2,
+        exclusiveAudio: false,
+        hapticsEnabled: false,
+      ),
+    );
+
+    // Verify 2 distinct physical files exist on disk!
+    expect(File(p.join(hostDir, 'shared_settings.json')).existsSync(), isTrue);
+    expect(File(p.join(hostDir, 'local_settings.json')).existsSync(), isTrue);
+
+    // Rule 2: 2-Way LAN Sync merges per-branch UTC -> BOTH devices get Windows EQ + Android OLED Black,
+    // while keeping local hardware settings (WASAPI / Haptics) 100% isolated!
+    final hostRepo = InMemoryLibraryRepository();
+    final clientRepo = InMemoryLibraryRepository();
+    final server = LanSyncServer(
+      repository: hostRepo,
+      settingsStore: hostStore,
+    );
+    final client = LanSyncClient();
+    addTearDown(() async {
+      await server.stop();
+      client.dispose();
+    });
+
+    final info = await server.start(
+      port: 0,
+      customPin: '112233',
+      bindAddress: InternetAddress.loopbackIPv4,
+    );
+    final target = LanSyncPairingTarget.tryParse(info.pairingUri)!;
+
+    final summary = await client.syncWithHost(
+      target: target,
+      repository: clientRepo,
+      settingsStore: clientStore,
+      downloadAudioFiles: false,
+    );
+    expect(summary.settingsBranchesMerged, greaterThanOrEqualTo(2));
+
+    final hostSharedAfter = await hostStore.loadShared();
+    final clientSharedAfter = await clientStore.loadShared();
+    final hostLocalAfter = await hostStore.loadLocal();
+    final clientLocalAfter = await clientStore.loadLocal();
+
+    // Both devices now have Windows EQ ('studio') AND Android Appearance ('oledBlack' + 'staticCover')!
+    expect(hostSharedAfter.dsp.eqPresetId, 'studio');
+    expect(hostSharedAfter.appearance.themeSurfaceMode,
+        EvalThemeSurfaceMode.oledBlack);
+    expect(clientSharedAfter.dsp.eqPresetId, 'studio');
+    expect(clientSharedAfter.appearance.themeSurfaceMode,
+        EvalThemeSurfaceMode.oledBlack);
+
+    // Local hardware settings remain 100% untouched on each device!
+    expect(hostLocalAfter.exclusiveAudio, isTrue);
+    expect(hostLocalAfter.selectedAudioDeviceName, 'wasapi/fiio_k7');
+    expect(clientLocalAfter.exclusiveAudio, isFalse);
+    expect(clientLocalAfter.hapticsEnabled, isFalse);
   });
 }
 

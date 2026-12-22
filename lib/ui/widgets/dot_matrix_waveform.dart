@@ -1,13 +1,15 @@
 import 'dart:math' as math;
 
 import 'package:eval_audio/ui/theme/eval_theme.dart';
+import 'package:eval_audio/ui/widgets/ambient_glow_backdrop.dart';
 import 'package:flutter/material.dart';
 
-/// Interactive 60fps Dot-Matrix waveform scrubber.
+/// Interactive 60fps Tech Glyph Matrix Red Waveform scrubber.
 ///
-/// - Renders symmetric vertical columns of circular LED dots.
-/// - Played columns light up in tactile red-orange (`#FF3B30`); upcoming
-///   columns remain dim hardware gray (`#3A3A3C`).
+/// - Renders symmetric vertical columns of circular LED dots over a Matte
+///   Charcoal surface with subtle translucent ambient adaptation.
+/// - Played columns glow in signature LED Red (`#FF3B30`) with a crisp
+///   playhead halo; upcoming columns remain tactile charcoal gray.
 /// - Supports tap & horizontal drag scrubbing.
 /// - Runs a subtle 60fps harmonic pulse around the playhead ONLY while playing
 ///   (immediately stops ticker when paused/idle to save CPU & battery).
@@ -20,7 +22,8 @@ class DotMatrixWaveform extends StatefulWidget {
     required this.trackSeed,
     this.amplitudes,
     this.onSeekRatio,
-    this.height = 56,
+    this.height = 58,
+    this.rows = 7,
   });
 
   final double progress;
@@ -30,6 +33,7 @@ class DotMatrixWaveform extends StatefulWidget {
   final List<double>? amplitudes;
   final ValueChanged<double>? onSeekRatio;
   final double height;
+  final int rows;
 
   /// Generates a deterministic, musically shaped waveform envelope in [0.15, 1.0].
   static List<double> generateEnvelope(String seed, int barCount) {
@@ -148,15 +152,27 @@ class _DotMatrixWaveformState extends State<DotMatrixWaveform>
             child: Container(
               height: widget.height,
               width: double.infinity,
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 7),
               decoration: BoxDecoration(
-                color: EvalColors.background,
-                borderRadius: BorderRadius.circular(12),
+                color: AmbientSurfaceScope.maybeOf(context)?.enabled == true
+                    ? EvalColors.background.withAlpha(168)
+                    : EvalColors.background,
+                borderRadius: BorderRadius.circular(14),
                 border: Border.all(
                   color: _dragRatio != null
-                      ? EvalColors.accent.withAlpha(150)
-                      : EvalColors.border,
+                      ? EvalColors.accent.withAlpha(185)
+                      : (widget.isPlaying
+                          ? EvalColors.accent.withAlpha(78)
+                          : EvalColors.border),
                 ),
+                boxShadow: [
+                  if (_dragRatio != null || widget.isPlaying)
+                    BoxShadow(
+                      color: EvalColors.accent
+                          .withAlpha(_dragRatio != null ? 36 : 16),
+                      blurRadius: _dragRatio != null ? 16 : 10,
+                    ),
+                ],
               ),
               child: AnimatedBuilder(
                 animation: _pulseController,
@@ -168,6 +184,7 @@ class _DotMatrixWaveformState extends State<DotMatrixWaveform>
                       isPlaying: widget.isPlaying,
                       enabled: widget.enabled,
                       pulsePhase: _pulseController.value * 2 * math.pi,
+                      rows: widget.rows,
                     ),
                   );
                 },
@@ -197,6 +214,7 @@ class _DotMatrixWaveformPainter extends CustomPainter {
     required this.isPlaying,
     required this.enabled,
     required this.pulsePhase,
+    required this.rows,
   });
 
   final List<double> bars;
@@ -204,24 +222,27 @@ class _DotMatrixWaveformPainter extends CustomPainter {
   final bool isPlaying;
   final bool enabled;
   final double pulsePhase;
-
-  static const int _rows = 7;
+  final int rows;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (bars.isEmpty || size.width <= 0 || size.height <= 0) return;
 
     final colCount = bars.length;
+    final rowCount = rows.clamp(5, 11);
     final colStep = size.width / colCount;
-    final rowStep = size.height / _rows;
-    final centerRow = (_rows - 1) / 2.0;
-    final dotRadius = math.min(colStep, rowStep) * 0.28;
+    final rowStep = size.height / rowCount;
+    final centerRow = (rowCount - 1) / 2.0;
+    final dotRadius = math.min(colStep, rowStep) * 0.29;
     final playheadCol = (progress * (colCount - 1)).round();
 
     final playedPaint = Paint()..color = EvalColors.accent;
+    final headGlowPaint = Paint()
+      ..color = EvalColors.accent.withAlpha(90)
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 4.5);
     final headPaint = Paint()..color = EvalColors.textPrimary;
     final unplayedPaint = Paint()..color = EvalColors.borderActive;
-    final dimPaint = Paint()..color = const Color(0xFF1A1A1E);
+    final dimPaint = Paint()..color = const Color(0xFF1F2225);
 
     for (var col = 0; col < colCount; col++) {
       final cx = (col + 0.5) * colStep;
@@ -242,10 +263,14 @@ class _DotMatrixWaveformPainter extends CustomPainter {
       final isPlayed = enabled && col < playheadCol;
       final isHead = enabled && col == playheadCol;
 
-      for (var row = 0; row < _rows; row++) {
+      for (var row = 0; row < rowCount; row++) {
         final cy = (row + 0.5) * rowStep;
         final distFromCenter = (row - centerRow).abs();
         final lit = distFromCenter <= activeHalfSpan + 0.15;
+
+        if (isHead && lit) {
+          canvas.drawCircle(Offset(cx, cy), dotRadius * 1.9, headGlowPaint);
+        }
 
         Paint paint;
         if (!lit) {
@@ -269,6 +294,7 @@ class _DotMatrixWaveformPainter extends CustomPainter {
         oldDelegate.isPlaying != isPlaying ||
         oldDelegate.enabled != enabled ||
         oldDelegate.pulsePhase != pulsePhase ||
+        oldDelegate.rows != rows ||
         oldDelegate.bars != bars;
   }
 }

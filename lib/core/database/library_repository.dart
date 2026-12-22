@@ -45,6 +45,7 @@ class PlaylistRecord {
 
 /// Persistence contract for EvalAudio's local music library, lyrics & state.
 abstract class LibraryRepository {
+  bool get isInMemory => false;
   Future<void> initialize();
   Future<List<AudioTrack>> getAllTracks();
   Future<void> upsertTracks(List<AudioTrack> tracks);
@@ -62,6 +63,7 @@ abstract class LibraryRepository {
   Future<void> setSetting(String key, String value);
   Future<CachedLyricsRecord?> getCachedLyrics(String trackId);
   Future<List<CachedLyricsRecord>> getAllCachedLyrics();
+  Future<void> deleteCachedLyrics(String trackId);
   Future<void> saveCachedLyrics({
     required String trackId,
     required String rawLrc,
@@ -86,10 +88,14 @@ class SqliteLibraryRepository implements LibraryRepository {
     String? coverCacheDir,
     String? downloadsDir,
     String? syncedAudioDir,
+    bool isInMemory = false,
   })  : _db = database,
         _coverCacheDir = coverCacheDir,
         _downloadsDir = downloadsDir,
-        _syncedAudioDir = syncedAudioDir;
+        _syncedAudioDir = syncedAudioDir,
+        _isInMemory = isInMemory;
+
+  static const int kSchemaVersion = 4;
 
   /// Creates an in-memory SQLite instance ideal for fast unit/integration tests.
   factory SqliteLibraryRepository.inMemory({
@@ -102,6 +108,7 @@ class SqliteLibraryRepository implements LibraryRepository {
       coverCacheDir: coverCacheDir,
       downloadsDir: downloadsDir,
       syncedAudioDir: syncedAudioDir,
+      isInMemory: true,
     );
     repo._migrate(repo._db!);
     return repo;
@@ -111,7 +118,11 @@ class SqliteLibraryRepository implements LibraryRepository {
   String? _coverCacheDir;
   String? _downloadsDir;
   String? _syncedAudioDir;
+  final bool _isInMemory;
   bool _initialized = false;
+
+  @override
+  bool get isInMemory => _isInMemory;
 
   Database get _requireDb {
     final db = _db;
@@ -249,6 +260,14 @@ class SqliteLibraryRepository implements LibraryRepository {
         PRIMARY KEY (playlist_id, track_id)
       );
     ''');
+
+    final userVersionRows = db.select('PRAGMA user_version;');
+    final currentVersion = userVersionRows.isNotEmpty
+        ? (userVersionRows.first['user_version'] as int? ?? 0)
+        : 0;
+    if (currentVersion < kSchemaVersion) {
+      db.execute('PRAGMA user_version = $kSchemaVersion;');
+    }
   }
 
   @override
@@ -558,6 +577,12 @@ class SqliteLibraryRepository implements LibraryRepository {
   }
 
   @override
+  Future<void> deleteCachedLyrics(String trackId) async {
+    await initialize();
+    _requireDb.execute('DELETE FROM lyrics_cache WHERE track_id = ?;', [trackId]);
+  }
+
+  @override
   Future<void> saveCachedLyrics({
     required String trackId,
     required String rawLrc,
@@ -626,6 +651,9 @@ class SqliteLibraryRepository implements LibraryRepository {
 
 /// Lightweight in-memory repository for pure Dart/Widget tests without disk I/O.
 class InMemoryLibraryRepository implements LibraryRepository {
+  @override
+  bool get isInMemory => true;
+
   final Map<String, AudioTrack> _tracks = {};
   final Set<String> _folders = {};
   final Map<String, String> _settings = {};
@@ -739,6 +767,11 @@ class InMemoryLibraryRepository implements LibraryRepository {
   @override
   Future<List<CachedLyricsRecord>> getAllCachedLyrics() async =>
       _lyrics.values.toList(growable: false);
+
+  @override
+  Future<void> deleteCachedLyrics(String trackId) async {
+    _lyrics.remove(trackId);
+  }
 
   @override
   Future<void> saveCachedLyrics({

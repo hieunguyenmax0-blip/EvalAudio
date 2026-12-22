@@ -5,6 +5,7 @@ import 'package:audio_metadata_reader/audio_metadata_reader.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
 import 'package:eval_audio/core/lyrics/ai_lyrics_service.dart';
+import 'package:eval_audio/core/lyrics/auto_lyrics_aligner.dart';
 import 'package:eval_audio/core/lyrics/instrumental_detector.dart';
 import 'package:eval_audio/core/lyrics/lrc_parser.dart';
 import 'package:eval_audio/core/lyrics/netease_lyrics_provider.dart';
@@ -64,10 +65,12 @@ class LyricsService {
     http.Client? client,
     NetEaseLyricsProvider? neteaseProvider,
     AiLyricsService? aiService,
+    AutoLyricsAligner? autoAligner,
   })  : _repository = repository,
         _client = client ?? http.Client(),
         _netease = neteaseProvider ?? NetEaseLyricsProvider(),
-        _aiService = aiService ?? AiLyricsService();
+        _aiService = aiService ?? AiLyricsService(),
+        _autoAligner = autoAligner ?? const AutoLyricsAligner();
 
   static const String kGeminiApiKeySetting = 'gemini_api_key';
 
@@ -76,10 +79,51 @@ class LyricsService {
     caseSensitive: false,
   );
 
+  static final RegExp _placeholderTitlePattern = RegExp(
+    r'^(track|chapter|segment|part|audio|clip|video)\s*#?\s*\d+$',
+    caseSensitive: false,
+  );
+
+  /// Returns `true` for generic auto-split names (`Track 01`, `Chapter 2`)
+  /// so we don't fetch & cache wrong random songs from online lyrics APIs.
+  static bool isPlaceholderTitle(String title) {
+    final cleaned = FilenameCleaner.cleanTitleOrName(title).trim();
+    return cleaned.isEmpty || _placeholderTitlePattern.hasMatch(cleaned);
+  }
+
+  /// Resolves clean `(title, artist)` search terms from a track, even if a
+  /// split track still has `"01 - Artist - Title"` inside `track.title`.
+  static ({String title, String artist, bool hasKnownArtist})
+      extractCleanQueryPair(AudioTrack track) {
+    var title = track.title.trim();
+    var artist = track.artist.trim();
+    final unknownArtist =
+        artist.isEmpty || artist.toLowerCase() == 'unknown artist';
+
+    if (unknownArtist) {
+      final parsed = FilenameCleaner.parseArtistAndTitle(title);
+      title = parsed.title;
+      artist = parsed.artist;
+    }
+
+    title = _normalizeSearchTextStatic(title);
+    artist = _normalizeSearchTextStatic(artist);
+    final hasKnownArtist =
+        artist.isNotEmpty && artist.toLowerCase() != 'unknown artist';
+    return (title: title, artist: artist, hasKnownArtist: hasKnownArtist);
+  }
+
+  static String _normalizeSearchTextStatic(String raw) {
+    var cleaned = FilenameCleaner.cleanTitleOrName(raw);
+    cleaned = cleaned.replaceAll(_featPattern, ' ');
+    return cleaned.replaceAll(RegExp(r'\s{2,}'), ' ').trim();
+  }
+
   final LibraryRepository _repository;
   final http.Client _client;
   final NetEaseLyricsProvider _netease;
   final AiLyricsService _aiService;
+  final AutoLyricsAligner _autoAligner;
 
   Future<String?> getSavedGeminiApiKey() =>
       _repository.getSetting(kGeminiApiKeySetting);
@@ -138,30 +182,58 @@ class LyricsService {
       }
     }
 
-    // 2) Instrumental Guard: hide lyrics automatically for pure instrumentals.
+    // 2) Skip network auto-lookup for generic split placeholders ("Track 01")
+    // so we never pollute SQLite cache with wrong random lyrics.
+    if (isPlaceholderTitle(track.title)) {
+      return null;
+    }
+
+    // 3) Instrumental Guard: hide lyrics automatically for pure instrumentals.
     if (!bypassInstrumentalHeuristic &&
         InstrumentalDetector.isLikelyInstrumental(track)) {
       return ParsedLyrics.instrumental(sourceLabel: 'AUTO INSTRUMENTAL');
     }
 
-    // 3) Tier-A: LRCLIB (great Western / Global synced .lrc).
-    final lrclibResult = await _fetchFromLrclibSmart(track);
-    if (lrclibResult != null && (lrclibResult.isSynced || lrclibResult.isInstrumental)) {
-      await _cacheParsedResult(track.id, lrclibResult);
-      return lrclibResult;
-    }
+    // 4) Cross-provider duration-aware lookup (LRCLIB + NetEase in parallel)
+    // so if an MV (e.g. 4:07) has a closer duration match on NetEase vs studio
+    // 3:52 on LRCLIB (or vice versa), EvalAudio picks the closer version!
+    final fetched = await Future.wait([
+      _fetchFromLrclibSmart(track),
+      _fetchFromNetEaseSmart(track),
+    ]);
+    final lrclibMatch = fetched[0];
+    final neteaseMatch = fetched[1];
 
-    // 4) Tier-B: NetEase Cloud Music (massive C-Pop / V-Pop / J-Pop / K-Pop / Global synced .lrc).
-    final neteaseResult = await _fetchFromNetEaseSmart(track);
-    if (neteaseResult != null) {
-      await _cacheParsedResult(track.id, neteaseResult);
-      return neteaseResult;
-    }
+    final trackDurSec = track.duration?.inSeconds ?? 0;
+    final bestMatch = pickBestCrossProviderMatch(
+      lrclib: lrclibMatch,
+      netease: neteaseMatch,
+      targetDurationSec: trackDurSec,
+    );
 
-    // If LRCLIB had plain lyrics, use them now before Lyrics.ovh.
-    if (lrclibResult != null && !lrclibResult.isEmpty) {
-      await _cacheParsedResult(track.id, lrclibResult);
-      return lrclibResult;
+    if (bestMatch != null) {
+      var resolved = bestMatch.lyrics;
+      // Tier-2 Auto-Align: if local MV is noticeably longer (>= 5s) than the
+      // matched synced lyrics, probe leading silence with FFmpeg to auto-shift
+      // silent MV intros cleanly while keeping outro-padded MVs at 0.0s.
+      if (!track.isRemoteStream &&
+          resolved.isSynced &&
+          !resolved.isInstrumental &&
+          trackDurSec > 0 &&
+          bestMatch.durationSec > 0 &&
+          (trackDurSec - bestMatch.durationSec) >= 5) {
+        final autoOffsetMs = await _autoAligner.detectIntroOffsetMs(
+          audioFilePath: track.path,
+          trackDurationSec: trackDurSec,
+          matchedLyricsDurationSec: bestMatch.durationSec,
+        );
+        if (autoOffsetMs != 0) {
+          resolved = resolved.copyWith(offsetMs: autoOffsetMs);
+        }
+      }
+
+      await _cacheParsedResult(track.id, resolved);
+      return resolved;
     }
 
     // 5) Tier-C: Lyrics.ovh free plain-lyrics fallback.
@@ -248,13 +320,14 @@ class LyricsService {
     );
   }
 
-  /// Adjusts and persists timing offset in milliseconds (e.g. -500 / +500ms).
+  /// Adjusts and persists timing offset in milliseconds (up to ±60s so
+  /// YouTube MVs with long cinematic intros/outros sync effortlessly).
   Future<ParsedLyrics> updateOffsetMs(
     String trackId,
     ParsedLyrics current,
     int newOffsetMs,
   ) async {
-    final clamped = newOffsetMs.clamp(-10000, 10000);
+    final clamped = newOffsetMs.clamp(-60000, 60000);
     final updated = current.copyWith(offsetMs: clamped);
     if (current.rawLrc != null) {
       await _repository.saveCachedLyrics(
@@ -268,6 +341,82 @@ class LyricsService {
       );
     }
     return updated;
+  }
+
+  /// One-tap MV sync: aligns [line] to the current playback [position]
+  /// (`offsetMs = line.timestamp - position`) and persists to SQLite.
+  Future<ParsedLyrics> alignLineToPosition({
+    required String trackId,
+    required ParsedLyrics current,
+    required LyricLine line,
+    required Duration position,
+  }) {
+    final nextOffsetMs = line.timestamp.inMilliseconds - position.inMilliseconds;
+    return updateOffsetMs(trackId, current, nextOffsetMs);
+  }
+
+  /// Runs FFmpeg leading-silence detection on demand to auto-align MV intros
+  /// and saves the computed offset to SQLite.
+  Future<({ParsedLyrics lyrics, int detectedOffsetMs})>
+      autoAlignWithFfmpeg({
+    required AudioTrack track,
+    required ParsedLyrics current,
+  }) async {
+    if (track.isRemoteStream || !current.isSynced) {
+      return (lyrics: current, detectedOffsetMs: 0);
+    }
+    final detected = await _autoAligner.detectIntroOffsetMs(
+      audioFilePath: track.path,
+      trackDurationSec: track.duration?.inSeconds ?? 0,
+      matchedLyricsDurationSec: 0,
+    );
+    if (detected == 0) {
+      return (lyrics: current, detectedOffsetMs: 0);
+    }
+    final updated = await updateOffsetMs(track.id, current, detected);
+    return (lyrics: updated, detectedOffsetMs: detected);
+  }
+
+  /// Pure cross-provider selector comparing LRCLIB & NetEase candidates by
+  /// synced status + duration proximity to [targetDurationSec].
+  static ({ParsedLyrics lyrics, int durationSec})? pickBestCrossProviderMatch({
+    required ({ParsedLyrics lyrics, int durationSec})? lrclib,
+    required ({ParsedLyrics lyrics, int durationSec})? netease,
+    required int targetDurationSec,
+  }) {
+    final candidates = [
+      ?lrclib,
+      ?netease,
+    ];
+    if (candidates.isEmpty) return null;
+    if (candidates.length == 1) return candidates.first;
+
+    int score(({ParsedLyrics lyrics, int durationSec}) item) {
+      var s = 0;
+      if (item.lyrics.isSynced) {
+        s += 60;
+      } else if (!item.lyrics.isEmpty) {
+        s += 20;
+      } else if (item.lyrics.isInstrumental) {
+        s += 10;
+      }
+      if (targetDurationSec > 0 && item.durationSec > 0) {
+        final diff = (item.durationSec - targetDurationSec).abs();
+        if (diff <= 3) {
+          s += 50;
+        } else if (diff <= 6) {
+          s += 30;
+        } else if (diff <= 12) {
+          s += 10;
+        } else if (diff > 25) {
+          s -= 25;
+        }
+      }
+      return s;
+    }
+
+    candidates.sort((a, b) => score(b).compareTo(score(a)));
+    return candidates.first;
   }
 
   /// Optional Gemini AI Audio-to-Lyrics (only when user explicitly triggers it).
@@ -396,11 +545,14 @@ class LyricsService {
         .toList(growable: false);
   }
 
-  Future<ParsedLyrics?> _fetchFromLrclibSmart(AudioTrack track) async {
-    final cleanTitle = _normalizeSearchText(track.title);
-    final cleanArtist = _normalizeSearchText(track.artist);
-    final hasKnownArtist =
-        cleanArtist.isNotEmpty && cleanArtist.toLowerCase() != 'unknown artist';
+  Future<({ParsedLyrics lyrics, int durationSec})?> _fetchFromLrclibSmart(
+    AudioTrack track,
+  ) async {
+    final pair = extractCleanQueryPair(track);
+    final cleanTitle = pair.title;
+    final cleanArtist = pair.artist;
+    final hasKnownArtist = pair.hasKnownArtist;
+    if (cleanTitle.isEmpty) return null;
     final trackDurationSec = track.duration?.inSeconds ?? 0;
 
     try {
@@ -418,7 +570,10 @@ class LyricsService {
           final candidate = _candidateFromLrclibJson(
             jsonDecode(res.body) as Map<String, dynamic>,
           );
-          return _parsedFromLrclibCandidate(candidate);
+          final parsed = _parsedFromLrclibCandidate(candidate);
+          if (parsed != null) {
+            return (lyrics: parsed, durationSec: candidate.durationSeconds);
+          }
         }
       }
 
@@ -431,7 +586,12 @@ class LyricsService {
         final candidates = await _searchLrclibCandidates(q);
         if (candidates.isEmpty) continue;
         final best = _pickBestLrclibCandidate(candidates, trackDurationSec);
-        if (best != null) return _parsedFromLrclibCandidate(best);
+        if (best != null) {
+          final parsed = _parsedFromLrclibCandidate(best);
+          if (parsed != null) {
+            return (lyrics: parsed, durationSec: best.durationSeconds);
+          }
+        }
       }
     } catch (_) {
       // Offline or timeout.
@@ -439,11 +599,14 @@ class LyricsService {
     return null;
   }
 
-  Future<ParsedLyrics?> _fetchFromNetEaseSmart(AudioTrack track) async {
-    final cleanTitle = _normalizeSearchText(track.title);
-    final cleanArtist = _normalizeSearchText(track.artist);
-    final hasKnownArtist =
-        cleanArtist.isNotEmpty && cleanArtist.toLowerCase() != 'unknown artist';
+  Future<({ParsedLyrics lyrics, int durationSec})?> _fetchFromNetEaseSmart(
+    AudioTrack track,
+  ) async {
+    final pair = extractCleanQueryPair(track);
+    final cleanTitle = pair.title;
+    final cleanArtist = pair.artist;
+    final hasKnownArtist = pair.hasKnownArtist;
+    if (cleanTitle.isEmpty) return null;
     final trackDurationSec = track.duration?.inSeconds ?? 0;
 
     final queries = <String>[
@@ -452,7 +615,7 @@ class LyricsService {
     ];
 
     for (final q in queries) {
-      final matches = await _netease.searchSongs(q, limit: 5);
+      final matches = await _netease.searchSongs(q, limit: 6);
       if (matches.isEmpty) continue;
 
       // Sort by duration proximity when duration is known.
@@ -469,14 +632,21 @@ class LyricsService {
         final payload = await _netease.fetchLyricsById(candidate.songId);
         if (payload == null) continue;
         if (payload.isInstrumental) {
-          return ParsedLyrics.instrumental(sourceLabel: 'NETEASE INSTRUMENTAL');
+          return (
+            lyrics: ParsedLyrics.instrumental(
+              sourceLabel: 'NETEASE INSTRUMENTAL',
+            ),
+            durationSec: candidate.durationSeconds,
+          );
         }
         if (payload.syncedLrc != null && payload.syncedLrc!.isNotEmpty) {
           final parsed = LrcParser.parse(
             payload.syncedLrc!,
             sourceLabel: 'NETEASE SYNCED',
           );
-          if (!parsed.isEmpty) return parsed;
+          if (!parsed.isEmpty) {
+            return (lyrics: parsed, durationSec: candidate.durationSeconds);
+          }
         }
       }
     }
@@ -484,11 +654,10 @@ class LyricsService {
   }
 
   Future<ParsedLyrics?> _fetchFromLyricsOvh(AudioTrack track) async {
-    final cleanTitle = _normalizeSearchText(track.title);
-    final cleanArtist = _normalizeSearchText(track.artist);
-    if (cleanTitle.isEmpty ||
-        cleanArtist.isEmpty ||
-        cleanArtist.toLowerCase() == 'unknown artist') {
+    final pair = extractCleanQueryPair(track);
+    final cleanTitle = pair.title;
+    final cleanArtist = pair.artist;
+    if (cleanTitle.isEmpty || !pair.hasKnownArtist) {
       return null;
     }
 

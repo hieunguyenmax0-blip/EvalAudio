@@ -5,6 +5,7 @@ import 'package:eval_audio/features/library/track_action_menu.dart';
 import 'package:eval_audio/features/player/player_controller.dart';
 import 'package:eval_audio/features/player/player_state.dart';
 import 'package:eval_audio/ui/theme/eval_theme.dart';
+import 'package:eval_audio/ui/widgets/ambient_glow_backdrop.dart';
 import 'package:eval_audio/ui/widgets/bento_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -224,23 +225,33 @@ class _ArtistsLibraryViewState extends ConsumerState<ArtistsLibraryView> {
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     color: EvalColors.surface,
-                    border: Border.all(color: EvalColors.accent.withAlpha(155)),
+                    border: hasCover
+                        ? null
+                        : Border.all(color: EvalColors.accent.withAlpha(120)),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withAlpha(135),
+                        blurRadius: 10,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
                   ),
-                  clipBehavior: Clip.antiAlias,
-                  child: hasCover
-                      ? Image.file(File(coverPath), fit: BoxFit.cover)
-                      : Center(
-                          child: Text(
-                            artist.name.isNotEmpty
-                                ? artist.name.characters.first.toUpperCase()
-                                : '?',
-                            style: EvalTheme.monoStyle(
-                              fontSize: 26,
-                              fontWeight: FontWeight.w700,
-                              color: EvalColors.accent,
+                  child: ClipOval(
+                    child: hasCover
+                        ? Image.file(File(coverPath), fit: BoxFit.cover)
+                        : Center(
+                            child: Text(
+                              artist.name.isNotEmpty
+                                  ? artist.name.characters.first.toUpperCase()
+                                  : '?',
+                              style: EvalTheme.monoStyle(
+                                fontSize: 26,
+                                fontWeight: FontWeight.w700,
+                                color: EvalColors.accent,
+                              ),
                             ),
                           ),
-                        ),
+                  ),
                 ),
                 const SizedBox(width: 14),
                 Expanded(
@@ -505,6 +516,7 @@ class _ArtistGridCard extends StatelessWidget {
         !coverPath.startsWith('http') &&
         File(coverPath).existsSync();
 
+    final ambient = AmbientSurfaceScope.maybeOf(context);
     return InkWell(
       onTap: onTap,
       borderRadius: BorderRadius.circular(16),
@@ -512,12 +524,16 @@ class _ArtistGridCard extends StatelessWidget {
         duration: const Duration(milliseconds: 180),
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(
-          color: isActive ? EvalColors.accentSoft : EvalColors.background,
+          color: isActive
+              ? EvalColors.accentSoft
+              : (ambient?.enabled == true
+                  ? Colors.black.withAlpha(72)
+                  : EvalColors.background),
           borderRadius: BorderRadius.circular(16),
           border: Border.all(
             color: isActive
                 ? EvalColors.accent.withAlpha(165)
-                : EvalColors.border,
+                : (ambient?.borderColor() ?? EvalColors.border),
           ),
         ),
         child: Column(
@@ -530,28 +546,38 @@ class _ArtistGridCard extends StatelessWidget {
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
                     color: EvalColors.surface,
-                    border: Border.all(
-                      color: isActive
-                          ? EvalColors.accent
-                          : EvalColors.borderActive,
-                      width: 1.5,
-                    ),
+                    border: hasCover
+                        ? null
+                        : Border.all(
+                            color: isActive
+                                ? EvalColors.accent
+                                : EvalColors.borderActive,
+                            width: 1.2,
+                          ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withAlpha(125),
+                        blurRadius: 10,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
                   ),
-                  clipBehavior: Clip.antiAlias,
-                  child: hasCover
-                      ? Image.file(File(coverPath), fit: BoxFit.cover)
-                      : Center(
-                          child: Text(
-                            artist.name.isNotEmpty
-                                ? artist.name.characters.first.toUpperCase()
-                                : '?',
-                            style: EvalTheme.monoStyle(
-                              fontSize: 28,
-                              fontWeight: FontWeight.w700,
-                              color: EvalColors.accent,
+                  child: ClipOval(
+                    child: hasCover
+                        ? Image.file(File(coverPath), fit: BoxFit.cover)
+                        : Center(
+                            child: Text(
+                              artist.name.isNotEmpty
+                                  ? artist.name.characters.first.toUpperCase()
+                                  : '?',
+                              style: EvalTheme.monoStyle(
+                                fontSize: 28,
+                                fontWeight: FontWeight.w700,
+                                color: EvalColors.accent,
+                              ),
                             ),
                           ),
-                        ),
+                  ),
                 ),
               ),
             ),

@@ -104,6 +104,7 @@ class EvalPlayerState {
     this.themeSurfaceMode = EvalThemeSurfaceMode.ambientBlur,
     this.albumArtStyle = EvalAlbumArtStyle.vinylDisc,
     this.lyricsFontScale = 1.0,
+    this.lyricsAlignment = EvalLyricsAlignment.auto,
     this.hapticsEnabled = true,
     this.autoScanOnStartup = true,
     this.preloadNextTrack = true,
@@ -151,6 +152,7 @@ class EvalPlayerState {
   final EvalThemeSurfaceMode themeSurfaceMode;
   final EvalAlbumArtStyle albumArtStyle;
   final double lyricsFontScale;
+  final EvalLyricsAlignment lyricsAlignment;
   final bool hapticsEnabled;
   final bool autoScanOnStartup;
   final bool preloadNextTrack;
@@ -371,6 +373,7 @@ class EvalPlayerState {
     EvalThemeSurfaceMode? themeSurfaceMode,
     EvalAlbumArtStyle? albumArtStyle,
     double? lyricsFontScale,
+    EvalLyricsAlignment? lyricsAlignment,
     bool? hapticsEnabled,
     bool? autoScanOnStartup,
     bool? preloadNextTrack,
@@ -423,6 +426,7 @@ class EvalPlayerState {
       themeSurfaceMode: themeSurfaceMode ?? this.themeSurfaceMode,
       albumArtStyle: albumArtStyle ?? this.albumArtStyle,
       lyricsFontScale: lyricsFontScale ?? this.lyricsFontScale,
+      lyricsAlignment: lyricsAlignment ?? this.lyricsAlignment,
       hapticsEnabled: hapticsEnabled ?? this.hapticsEnabled,
       autoScanOnStartup: autoScanOnStartup ?? this.autoScanOnStartup,
       preloadNextTrack: preloadNextTrack ?? this.preloadNextTrack,

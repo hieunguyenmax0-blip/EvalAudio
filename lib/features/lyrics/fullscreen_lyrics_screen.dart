@@ -61,7 +61,7 @@ class _FullscreenLyricsScreenState
     extends ConsumerState<FullscreenLyricsScreen> {
   final ScrollController _scrollController = ScrollController();
 
-  String? _loadedTrackId;
+  String? _loadedTrackSignature;
   bool _isLoading = false;
   bool _showTranslation = true;
   bool _isUserScrolling = false;
@@ -87,14 +87,18 @@ class _FullscreenLyricsScreenState
     _resumeAutoScrollTimer?.cancel();
   }
 
+  String _signatureFor(AudioTrack track) =>
+      '${track.id}|${track.title.trim()}|${track.artist.trim()}';
+
   Future<void> _loadLyrics(AudioTrack track) async {
+    final signature = _signatureFor(track);
     setState(() {
-      _loadedTrackId = track.id;
+      _loadedTrackSignature = signature;
       _isLoading = true;
     });
     final service = ref.read(lyricsServiceProvider);
     final result = await service.getLyricsForTrack(track);
-    if (!mounted || _loadedTrackId != track.id) return;
+    if (!mounted || _loadedTrackSignature != signature) return;
     setState(() {
       _setLyricsState(result);
       _isLoading = false;
@@ -109,6 +113,21 @@ class _FullscreenLyricsScreenState
       track.id,
       current,
       current.offsetMs + deltaMs,
+    );
+    if (!mounted) return;
+    setState(() => _lyrics = updated);
+  }
+
+  Future<void> _alignLineToNow(AudioTrack track, LyricLine line) async {
+    final current = _lyrics;
+    if (current == null || !current.isSynced) return;
+    final pos = ref.read(playerControllerProvider).position;
+    final service = ref.read(lyricsServiceProvider);
+    final updated = await service.alignLineToPosition(
+      trackId: track.id,
+      current: current,
+      line: line,
+      position: pos,
     );
     if (!mounted) return;
     setState(() => _lyrics = updated);
@@ -204,14 +223,14 @@ class _FullscreenLyricsScreenState
     final palette = paletteAsync.asData?.value ??
         CoverColorExtractor.fallbackFor(isLossless: track?.isLossless ?? false);
 
-    if (track != null && track.id != _loadedTrackId) {
+    if (track != null && _signatureFor(track) != _loadedTrackSignature) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && track.id != _loadedTrackId) {
+        if (mounted && _signatureFor(track) != _loadedTrackSignature) {
           unawaited(_loadLyrics(track));
         }
       });
-    } else if (track == null && _loadedTrackId != null) {
-      _loadedTrackId = null;
+    } else if (track == null && _loadedTrackSignature != null) {
+      _loadedTrackSignature = null;
       _setLyricsState(null);
     }
 
@@ -454,111 +473,165 @@ class _FullscreenLyricsScreenState
                 }
                 return false;
               },
-              child: SingleChildScrollView(
-                controller: _scrollController,
-                physics: const BouncingScrollPhysics(
-                  parent: AlwaysScrollableScrollPhysics(),
-                ),
-                padding: EdgeInsets.symmetric(
-                  vertical: isWide ? 84 : 52,
-                  horizontal: isWide ? 14 : 6,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: List<Widget>.generate(lyrics.lines.length, (idx) {
-                    final line = lyrics.lines[idx];
-                    final isActive = lyrics.isSynced && idx == activeIndex;
-                    final isPast =
-                        lyrics.isSynced && activeIndex >= 0 && idx < activeIndex;
-                    final translation = _showTranslation
-                        ? lyrics.translationForIndex(idx)
-                        : null;
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final alignment =
+                      ref.read(playerControllerProvider).lyricsAlignment;
+                  final isCentered = alignment == EvalLyricsAlignment.center ||
+                      (alignment == EvalLyricsAlignment.auto && !isWide);
+                  final sidePad = isWide
+                      ? (constraints.maxWidth * 0.06).clamp(16.0, 42.0)
+                      : (constraints.maxWidth * 0.06).clamp(12.0, 28.0);
+                  final textAlign =
+                      isCentered ? TextAlign.center : TextAlign.left;
+                  final crossAlign = isCentered
+                      ? CrossAxisAlignment.center
+                      : CrossAxisAlignment.start;
+                  final scalePivot =
+                      isCentered ? Alignment.center : Alignment.centerLeft;
 
-                    return Container(
-                      key: idx < _lineKeys.length ? _lineKeys[idx] : null,
-                      margin: EdgeInsets.only(bottom: isWide ? 20 : 16),
-                      child: InkWell(
-                        onTap: lyrics.isSynced
-                            ? () {
-                                final target = line.timestamp -
-                                    Duration(milliseconds: lyrics.offsetMs);
-                                controller.seek(
-                                  target.isNegative ? Duration.zero : target,
-                                );
-                                _snapBackToActiveLine();
-                              }
-                            : null,
-                        borderRadius: BorderRadius.circular(14),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          child: AnimatedScale(
-                            scale: isActive ? 1.03 : 1.0,
-                            alignment: Alignment.centerLeft,
-                            duration: const Duration(milliseconds: 280),
-                            curve: Curves.easeOutCubic,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                AnimatedDefaultTextStyle(
-                                  duration: const Duration(milliseconds: 260),
-                                  curve: Curves.easeOutCubic,
-                                  style: TextStyle(
-                                    fontSize: (isActive
-                                            ? (isWide ? 28 : 23)
-                                            : (isWide ? 21 : 18)) *
-                                        ref
-                                            .read(playerControllerProvider)
-                                            .lyricsFontScale,
-                                    fontWeight: isActive
-                                        ? FontWeight.w800
-                                        : FontWeight.w600,
-                                    height: 1.32,
-                                    color: isActive
-                                        ? Colors.white
-                                        : (isPast
-                                            ? Colors.white.withAlpha(72)
-                                            : Colors.white.withAlpha(122)),
-                                    shadows: isActive
-                                        ? [
-                                            Shadow(
-                                              color: glowColor.withAlpha(155),
-                                              blurRadius: 22,
-                                            ),
-                                          ]
-                                        : null,
+                  return SingleChildScrollView(
+                    controller: _scrollController,
+                    physics: const BouncingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics(),
+                    ),
+                    padding: EdgeInsets.symmetric(
+                      vertical: isWide ? 84 : 52,
+                      horizontal: sidePad,
+                    ),
+                    child: Center(
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 660),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: List<Widget>.generate(lyrics.lines.length,
+                              (idx) {
+                            final line = lyrics.lines[idx];
+                            final isActive =
+                                lyrics.isSynced && idx == activeIndex;
+                            final isPast = lyrics.isSynced &&
+                                activeIndex >= 0 &&
+                                idx < activeIndex;
+                            final translation = _showTranslation
+                                ? lyrics.translationForIndex(idx)
+                                : null;
+
+                            return Container(
+                              key: idx < _lineKeys.length
+                                  ? _lineKeys[idx]
+                                  : null,
+                              margin:
+                                  EdgeInsets.only(bottom: isWide ? 20 : 16),
+                              child: InkWell(
+                                onTap: lyrics.isSynced
+                                    ? () {
+                                        final target = line.timestamp -
+                                            Duration(
+                                              milliseconds: lyrics.offsetMs,
+                                            );
+                                        controller.seek(
+                                          target.isNegative
+                                              ? Duration.zero
+                                              : target,
+                                        );
+                                        _snapBackToActiveLine();
+                                      }
+                                    : null,
+                                onLongPress: lyrics.isSynced
+                                    ? () => _alignLineToNow(track, line)
+                                    : null,
+                                onSecondaryTap: lyrics.isSynced
+                                    ? () => _alignLineToNow(track, line)
+                                    : null,
+                                borderRadius: BorderRadius.circular(14),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 10,
+                                    vertical: 6,
                                   ),
-                                  child: Text(line.text),
-                                ),
-                                if (translation != null &&
-                                    translation.isNotEmpty) ...[
-                                  const SizedBox(height: 5),
-                                  Text(
-                                    translation,
-                                    style: TextStyle(
-                                      fontSize: isActive
-                                          ? (isWide ? 16 : 14)
-                                          : (isWide ? 13.5 : 12.5),
-                                      fontWeight: isActive
-                                          ? FontWeight.w500
-                                          : FontWeight.w400,
-                                      height: 1.35,
-                                      color: isActive
-                                          ? EvalColors.hiResGold.withAlpha(235)
-                                          : EvalColors.hiResGold.withAlpha(90),
+                                  child: AnimatedScale(
+                                    scale: isActive ? 1.03 : 1.0,
+                                    alignment: scalePivot,
+                                    duration:
+                                        const Duration(milliseconds: 280),
+                                    curve: Curves.easeOutCubic,
+                                    child: Column(
+                                      crossAxisAlignment: crossAlign,
+                                      children: [
+                                        AnimatedDefaultTextStyle(
+                                          duration: const Duration(
+                                            milliseconds: 260,
+                                          ),
+                                          curve: Curves.easeOutCubic,
+                                          style: TextStyle(
+                                            fontSize: (isActive
+                                                    ? (isWide ? 28 : 23)
+                                                    : (isWide ? 21 : 18)) *
+                                                ref
+                                                    .read(
+                                                      playerControllerProvider,
+                                                    )
+                                                    .lyricsFontScale,
+                                            fontWeight: isActive
+                                                ? FontWeight.w800
+                                                : FontWeight.w600,
+                                            height: 1.34,
+                                            color: isActive
+                                                ? Colors.white
+                                                : (isPast
+                                                    ? Colors.white
+                                                        .withAlpha(72)
+                                                    : Colors.white
+                                                        .withAlpha(122)),
+                                            shadows: isActive
+                                                ? [
+                                                    Shadow(
+                                                      color: glowColor
+                                                          .withAlpha(155),
+                                                      blurRadius: 22,
+                                                    ),
+                                                  ]
+                                                : null,
+                                          ),
+                                          child: Text(
+                                            line.text,
+                                            textAlign: textAlign,
+                                          ),
+                                        ),
+                                        if (translation != null &&
+                                            translation.isNotEmpty) ...[
+                                          const SizedBox(height: 5),
+                                          Text(
+                                            translation,
+                                            textAlign: textAlign,
+                                            style: TextStyle(
+                                              fontSize: isActive
+                                                  ? (isWide ? 16 : 14)
+                                                  : (isWide ? 13.5 : 12.5),
+                                              fontWeight: isActive
+                                                  ? FontWeight.w500
+                                                  : FontWeight.w400,
+                                              height: 1.35,
+                                              color: isActive
+                                                  ? EvalColors.hiResGold
+                                                      .withAlpha(235)
+                                                  : EvalColors.hiResGold
+                                                      .withAlpha(90),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
                                     ),
                                   ),
-                                ],
-                              ],
-                            ),
-                          ),
+                                ),
+                              ),
+                            );
+                          }),
                         ),
                       ),
-                    );
-                  }),
-                ),
+                    ),
+                  );
+                },
               ),
             ),
           ),

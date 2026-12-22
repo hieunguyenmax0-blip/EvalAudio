@@ -284,42 +284,31 @@ class FfmpegSplitterService {
       );
       final outPath = p.join(albumDir.path, fileName);
 
-      final startStr = _formatFfmpegDuration(seg.start);
-      final durStr = _formatFfmpegDuration(seg.duration);
-      final artist = seg.artist.trim().isEmpty
-          ? options.defaultArtist
-          : seg.artist.trim();
+      final parsedSeg = FilenameCleaner.parseArtistAndTitle(seg.title);
+      final cleanTitle = parsedSeg.title.trim().isEmpty
+          ? seg.title.trim()
+          : parsedSeg.title.trim();
+      final rawArtist = seg.artist.trim();
+      final artist = (rawArtist.isEmpty ||
+              rawArtist.toLowerCase() == 'unknown artist')
+          ? (parsedSeg.artist.toLowerCase() != 'unknown artist'
+              ? parsedSeg.artist
+              : options.defaultArtist)
+          : rawArtist;
 
-      final args = <String>[
-        '-y',
-        '-hide_banner',
-        '-loglevel',
-        'error',
-        '-ss',
-        startStr,
-        '-i',
-        probe.filePath,
-        '-t',
-        durStr,
-        '-vn',
-        if (containerSpec.canStreamCopy) ...['-c:a', 'copy'] else ...[
-          '-c:a',
-          'aac',
-          '-b:a',
-          '256k',
-        ],
-        '-map_metadata',
-        '-1',
-        '-metadata',
-        'title=${seg.title}',
-        '-metadata',
-        'artist=$artist',
-        '-metadata',
-        'album=${options.albumTitle}',
-        '-metadata',
-        'track=$trackNum/${enabledSegments.length}',
-        outPath,
-      ];
+      final args = buildCutArgs(
+        sourcePath: probe.filePath,
+        outputPath: outPath,
+        start: seg.start,
+        duration: seg.duration,
+        extension: containerSpec.extension,
+        canStreamCopy: containerSpec.canStreamCopy,
+        title: cleanTitle,
+        artist: artist,
+        album: options.albumTitle,
+        trackNumber: trackNum,
+        totalTracks: enabledSegments.length,
+      );
 
       final res = await Process.run(_ffmpegBin, args);
       if (res.exitCode == 0 && await File(outPath).exists()) {
@@ -571,6 +560,64 @@ class FfmpegSplitterService {
       return (extension: 'm4a', canStreamCopy: true);
     }
     return (extension: 'm4a', canStreamCopy: false);
+  }
+
+  /// Builds lossless FFmpeg cut arguments with zero-based PTS timestamp reset
+  /// (`-avoid_negative_ts make_zero` + `-start_at_zero` + `+faststart` for M4A)
+  /// so split tracks always start at `00:00.000` and stay 100% synced with lyrics.
+  static List<String> buildCutArgs({
+    required String sourcePath,
+    required String outputPath,
+    required Duration start,
+    required Duration duration,
+    required String extension,
+    required bool canStreamCopy,
+    required String title,
+    required String artist,
+    required String album,
+    required int trackNumber,
+    required int totalTracks,
+  }) {
+    final startStr = _formatFfmpegDuration(start);
+    final durStr = _formatFfmpegDuration(duration);
+    final ext = extension.toLowerCase();
+
+    return <String>[
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-fflags',
+      '+genpts',
+      '-ss',
+      startStr,
+      '-i',
+      sourcePath,
+      '-t',
+      durStr,
+      '-vn',
+      if (canStreamCopy) ...['-c:a', 'copy'] else ...[
+        '-c:a',
+        'aac',
+        '-b:a',
+        '256k',
+      ],
+      '-avoid_negative_ts',
+      'make_zero',
+      '-start_at_zero',
+      if (ext == 'm4a' || ext == 'mp4') ...['-movflags', '+faststart'],
+      '-map_metadata',
+      '-1',
+      '-metadata',
+      'title=$title',
+      '-metadata',
+      'artist=$artist',
+      '-metadata',
+      'album=$album',
+      '-metadata',
+      'track=$trackNumber/$totalTracks',
+      outputPath,
+    ];
   }
 
   static String _formatFfmpegDuration(Duration d) {

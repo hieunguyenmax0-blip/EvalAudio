@@ -29,30 +29,32 @@ class UpNextQueueCard extends ConsumerWidget {
 
     final body = queue.isEmpty
         ? Center(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  Icons.queue_music_rounded,
-                  size: 34,
-                  color: EvalColors.textMuted,
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  'UP NEXT QUEUE IS EMPTY',
-                  style: EvalTheme.monoStyle(
-                    fontSize: 11,
-                    color: EvalColors.textSecondary,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.queue_music_rounded,
+                    size: 30,
+                    color: EvalColors.textMuted,
                   ),
-                ),
-                if (onOpenSongs != null) ...[
-                  const SizedBox(height: 10),
-                  OutlinedButton(
-                    onPressed: onOpenSongs,
-                    child: const Text('Browse Songs'),
+                  const SizedBox(height: 8),
+                  Text(
+                    'UP NEXT QUEUE IS EMPTY',
+                    style: EvalTheme.monoStyle(
+                      fontSize: 11,
+                      color: EvalColors.textSecondary,
+                    ),
                   ),
+                  if (onOpenSongs != null) ...[
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      onPressed: onOpenSongs,
+                      child: const Text('Browse Songs'),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           )
         : ReorderableListView.builder(

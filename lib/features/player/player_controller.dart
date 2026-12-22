@@ -13,6 +13,7 @@ import 'package:eval_audio/core/lyrics/lyrics_service.dart';
 import 'package:eval_audio/core/metadata/metadata_extractor.dart';
 import 'package:eval_audio/core/metadata/metadata_lookup_service.dart';
 import 'package:eval_audio/core/platform/android_media_bridge.dart';
+import 'package:eval_audio/core/settings/settings_store.dart';
 import 'package:eval_audio/core/splitter/ffmpeg_splitter_service.dart';
 import 'package:eval_audio/core/sync/lan_sync_client.dart';
 import 'package:eval_audio/core/sync/lan_sync_server.dart';
@@ -68,11 +69,26 @@ final platformMediaBridgeProvider = Provider<PlatformMediaBridge>((ref) {
   return bridge;
 });
 
+/// Provides physical dual-file settings persistence (`shared_settings.json` +
+/// `local_settings.json`), automatically falling back to [InMemorySettingsStore]
+/// when running under an in-memory test [LibraryRepository].
+final settingsStoreProvider = Provider<SettingsStore>((ref) {
+  final repo = ref.watch(libraryRepositoryProvider);
+  if (repo.isInMemory) {
+    return InMemorySettingsStore();
+  }
+  return JsonFileSettingsStore();
+});
+
 final lanSyncServerProvider = Provider<LanSyncServer>((ref) {
   final server = LanSyncServer(
     repository: ref.read(libraryRepositoryProvider),
-    onHostDataChanged: () =>
-        ref.read(playerControllerProvider.notifier).reloadLibraryFromDatabase(),
+    settingsStore: ref.read(settingsStoreProvider),
+    onHostDataChanged: () async {
+      final ctrl = ref.read(playerControllerProvider.notifier);
+      await ctrl.reloadLibraryFromDatabase();
+      await ctrl.reloadSharedSettingsFromStore();
+    },
   );
   ref.onDispose(() {
     unawaited(server.stop());
@@ -120,6 +136,7 @@ class PlayerController extends Notifier<EvalPlayerState> {
   static const _kThemeSurfaceKey = 'theme_surface_mode';
   static const _kAlbumArtStyleKey = 'album_art_style';
   static const _kLyricsFontScaleKey = 'lyrics_font_scale';
+  static const _kLyricsAlignmentKey = 'lyrics_alignment';
   static const _kHapticsEnabledKey = 'haptics_enabled';
   static const _kAutoScanKey = 'auto_scan_startup';
   static const _kPreloadNextKey = 'preload_next_track';
@@ -134,9 +151,13 @@ class PlayerController extends Notifier<EvalPlayerState> {
   DateTime? _lastResumePersist;
   double? _preDuckVolume;
   Timer? _sleepTimer;
+  bool _hasUserMutatedSettings = false;
+  SharedSettingsDoc _sharedSettings = SharedSettingsDoc.defaults();
+  LocalSettingsDoc _localSettings = LocalSettingsDoc.defaults();
 
   AudioEngineService get _engine => ref.read(audioEngineProvider);
   LibraryRepository get _repository => ref.read(libraryRepositoryProvider);
+  SettingsStore get _settingsStore => ref.read(settingsStoreProvider);
   LocalAudioScanner get _scanner => ref.read(localScannerProvider);
   Random get _random => ref.read(shuffleRandomProvider);
   PlatformMediaBridge get _mediaBridge => ref.read(platformMediaBridgeProvider);
@@ -162,71 +183,64 @@ class PlayerController extends Notifier<EvalPlayerState> {
       final savedTracks = await _repository.getAllTracks();
       final savedPlaylists = await _repository.getPlaylists();
       final savedFolders = await _repository.getWatchedFolders();
-      final savedVolumeRaw = await _repository.getSetting(_kVolumeSettingKey);
-      final savedRateRaw = await _repository.getSetting(_kPlaybackRateKey);
-      final savedRgRaw = await _repository.getSetting(_kReplayGainSettingKey);
-      final savedExclRaw = await _repository.getSetting(_kExclusiveAudioKey);
-      final savedFadeRaw = await _repository.getSetting(_kCrossfadeSecondsKey);
-      final savedGaplessRaw = await _repository.getSetting(_kGaplessKey);
-      final savedMonoRaw = await _repository.getSetting(_kMonoAudioKey);
-      final savedDeviceRaw = await _repository.getSetting(_kAudioDeviceKey);
-      final savedEqOnRaw = await _repository.getSetting(_kEqEnabledKey);
-      final savedEqPresetRaw = await _repository.getSetting(_kEqPresetKey);
-      final savedEqBandsRaw = await _repository.getSetting(_kEqBandsKey);
-      final savedGlowRaw = await _repository.getSetting(_kAmbientGlowKey);
-      final savedThemeRaw = await _repository.getSetting(_kThemeSurfaceKey);
-      final savedArtStyleRaw = await _repository.getSetting(_kAlbumArtStyleKey);
-      final savedFontScaleRaw =
-          await _repository.getSetting(_kLyricsFontScaleKey);
-      final savedHapticsRaw = await _repository.getSetting(_kHapticsEnabledKey);
-      final savedAutoScanRaw = await _repository.getSetting(_kAutoScanKey);
-      final savedPreloadRaw = await _repository.getSetting(_kPreloadNextKey);
-      final savedWifiSyncRaw = await _repository.getSetting(_kWifiOnlySyncKey);
-      final savedResumeRaw = await _repository.getSetting(_kResumeDevicesKey);
-      final savedPauseHistRaw =
-          await _repository.getSetting(_kPauseHistoryKey);
-      final savedRecentRaw = await _repository.getSetting(_kRecentHistoryKey);
 
-      final savedVolume =
-          double.tryParse(savedVolumeRaw ?? '')?.clamp(0.0, 1.0) ?? 0.85;
-      final savedRate =
-          double.tryParse(savedRateRaw ?? '')?.clamp(0.5, 3.0) ?? 1.0;
-      final savedRg = EvalReplayGainMode.values.firstWhere(
-        (m) => m.name == savedRgRaw,
-        orElse: () => EvalReplayGainMode.track,
-      );
-      final savedExcl = savedExclRaw == 'true';
-      final savedFade = (int.tryParse(savedFadeRaw ?? '') ?? 0).clamp(0, 12);
-      final savedGapless = savedGaplessRaw != 'false';
-      final savedMono = savedMonoRaw == 'true';
-      final savedDevice = (savedDeviceRaw != null && savedDeviceRaw.isNotEmpty)
-          ? savedDeviceRaw
-          : 'auto';
-      final savedEqOn = savedEqOnRaw == 'true';
-      final savedEqPreset = savedEqPresetRaw ?? 'flat';
-      final savedEqBands = _parseBands(savedEqBandsRaw);
-      final savedTheme = EvalThemeSurfaceMode.values.firstWhere(
-        (m) => m.name == savedThemeRaw,
-        orElse: () => savedGlowRaw == 'false'
-            ? EvalThemeSurfaceMode.nothingDark
-            : EvalThemeSurfaceMode.ambientBlur,
-      );
-      final savedGlow = savedTheme == EvalThemeSurfaceMode.ambientBlur;
-      final savedArtStyle = EvalAlbumArtStyle.values.firstWhere(
-        (m) => m.name == savedArtStyleRaw,
-        orElse: () => EvalAlbumArtStyle.vinylDisc,
-      );
-      final savedFontScale =
-          double.tryParse(savedFontScaleRaw ?? '')?.clamp(0.85, 1.35) ?? 1.0;
-      final savedHaptics = savedHapticsRaw != 'false';
-      final savedAutoScan = savedAutoScanRaw != 'false';
-      final savedPreload = savedPreloadRaw != 'false';
-      final savedWifiSync = savedWifiSyncRaw != 'false';
-      final savedResume = savedResumeRaw != 'false';
-      final savedPauseHist = savedPauseHistRaw == 'true';
-      final savedRecent = _parseStringList(savedRecentRaw);
+      // Rule 1 & Rule 3: Load split `shared_settings.json` & `local_settings.json`
+      // (with automatic schema_version migration). On first boot after upgrading
+      // from legacy SQLite `app_settings`, migrate existing keys seamlessly once.
+      SharedSettingsDoc shared;
+      LocalSettingsDoc local;
+      if (await _settingsStore.hasPersistedFiles()) {
+        shared = await _settingsStore.loadShared();
+        local = await _settingsStore.loadLocal();
+      } else {
+        final migrated = await _migrateLegacySqliteSettingsIfAny();
+        shared = migrated.shared;
+        local = migrated.local;
+        await _settingsStore.saveShared(shared);
+        await _settingsStore.saveLocal(local);
+      }
 
       if (_disposed) return;
+      if (_hasUserMutatedSettings) {
+        // User or caller mutated settings before initial async hydration
+        // completed — hydrate library & folders only without clobbering edits!
+        state = state.copyWith(
+          libraryTracks: savedTracks,
+          playlists: savedPlaylists,
+          originalQueue:
+              state.originalQueue.isEmpty ? savedTracks : state.originalQueue,
+          queue: state.queue.isEmpty ? savedTracks : state.queue,
+          watchedFolders: savedFolders,
+          isHydrated: true,
+        );
+        return;
+      }
+      _sharedSettings = shared;
+      _localSettings = local;
+
+      final savedVolume = local.volume;
+      final savedRate = shared.playback.playbackRate;
+      final savedRg = shared.dsp.replayGainMode;
+      final savedExcl = local.exclusiveAudio;
+      final savedFade = shared.playback.crossfadeSeconds;
+      final savedGapless = shared.playback.gaplessPlayback;
+      final savedMono = shared.dsp.monoAudio;
+      final savedDevice = local.selectedAudioDeviceName;
+      final savedEqOn = shared.dsp.eqEnabled;
+      final savedEqPreset = shared.dsp.eqPresetId;
+      final savedEqBands = shared.dsp.eqBandsDb;
+      final savedTheme = shared.appearance.themeSurfaceMode;
+      final savedGlow = savedTheme == EvalThemeSurfaceMode.ambientBlur;
+      final savedArtStyle = shared.appearance.albumArtStyle;
+      final savedFontScale = shared.lyrics.lyricsFontScale;
+      final savedLyricsAlign = shared.lyrics.lyricsAlignment;
+      final savedHaptics = local.hapticsEnabled;
+      final savedAutoScan = local.autoScanOnStartup;
+      final savedPreload = shared.playback.preloadNextTrack;
+      final savedWifiSync = local.wifiOnlySync;
+      final savedResume = shared.privacy.resumeAcrossDevices;
+      final savedPauseHist = shared.privacy.pauseHistory;
+      final savedRecent = local.recentTrackIds;
 
       await _engine.setVolume(savedVolume);
       await _engine.setPlaybackRate(savedRate);
@@ -269,6 +283,7 @@ class PlayerController extends Notifier<EvalPlayerState> {
         themeSurfaceMode: savedTheme,
         albumArtStyle: savedArtStyle,
         lyricsFontScale: savedFontScale,
+        lyricsAlignment: savedLyricsAlign,
         hapticsEnabled: savedHaptics,
         autoScanOnStartup: savedAutoScan,
         preloadNextTrack: savedPreload,
@@ -1038,7 +1053,7 @@ class PlayerController extends Notifier<EvalPlayerState> {
     final clamped = volume.clamp(0.0, 1.0);
     state = state.copyWith(volume: clamped);
     await _engine.setVolume(clamped);
-    unawaited(_repository.setSetting(_kVolumeSettingKey, clamped.toString()));
+    await _persistLocal((l) => l.copyWith(volume: clamped));
   }
 
   Future<void> adjustVolume(double delta) => setVolume(state.volume + delta);
@@ -1049,7 +1064,11 @@ class PlayerController extends Notifier<EvalPlayerState> {
     state = state.copyWith(playbackRate: clamped);
     await _engine.setPlaybackRate(clamped);
     _syncPlatformMediaSession(force: true);
-    unawaited(_repository.setSetting(_kPlaybackRateKey, clamped.toString()));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        playback: s.playback.copyWith(updatedAtUtc: now, playbackRate: clamped),
+      ),
+    );
   }
 
   /// Toggles Smart Balanced Shuffle cleanly without interrupting audio.
@@ -1154,45 +1173,67 @@ class PlayerController extends Notifier<EvalPlayerState> {
     final clamped = seconds.clamp(0, 12);
     state = state.copyWith(crossfadeSeconds: clamped);
     await _engine.setCrossfadeSeconds(clamped);
-    unawaited(
-      _repository.setSetting(_kCrossfadeSecondsKey, clamped.toString()),
+    await _persistShared(
+      (s, now) => s.copyWith(
+        playback:
+            s.playback.copyWith(updatedAtUtc: now, crossfadeSeconds: clamped),
+      ),
     );
   }
 
   Future<void> setReplayGainMode(EvalReplayGainMode mode) async {
     state = state.copyWith(replayGainMode: mode);
     await _engine.setReplayGainMode(mode);
-    unawaited(_repository.setSetting(_kReplayGainSettingKey, mode.name));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        dsp: s.dsp.copyWith(updatedAtUtc: now, replayGainMode: mode),
+      ),
+    );
   }
 
   Future<void> setExclusiveAudio(bool enabled) async {
     state = state.copyWith(exclusiveAudio: enabled);
     await _engine.setExclusiveAudio(enabled);
-    unawaited(_repository.setSetting(_kExclusiveAudioKey, enabled.toString()));
+    await _persistLocal((l) => l.copyWith(exclusiveAudio: enabled));
   }
 
   Future<void> setGaplessPlayback(bool enabled) async {
     state = state.copyWith(gaplessPlayback: enabled);
     await _engine.setGaplessPlayback(enabled);
-    unawaited(_repository.setSetting(_kGaplessKey, enabled.toString()));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        playback:
+            s.playback.copyWith(updatedAtUtc: now, gaplessPlayback: enabled),
+      ),
+    );
   }
 
   Future<void> setMonoAudio(bool enabled) async {
     state = state.copyWith(monoAudio: enabled);
     await _engine.setMonoAudio(enabled);
-    unawaited(_repository.setSetting(_kMonoAudioKey, enabled.toString()));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        dsp: s.dsp.copyWith(updatedAtUtc: now, monoAudio: enabled),
+      ),
+    );
   }
 
   Future<void> selectAudioDevice(EvalAudioDevice device) async {
     state = state.copyWith(selectedAudioDeviceName: device.name);
     await _engine.setAudioDevice(device);
-    unawaited(_repository.setSetting(_kAudioDeviceKey, device.name));
+    await _persistLocal(
+      (l) => l.copyWith(selectedAudioDeviceName: device.name),
+    );
   }
 
   Future<void> setEqEnabled(bool enabled) async {
     state = state.copyWith(eqEnabled: enabled);
     await _engine.setEqualizer(enabled: enabled, bandsDb: state.eqBandsDb);
-    unawaited(_repository.setSetting(_kEqEnabledKey, enabled.toString()));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        dsp: s.dsp.copyWith(updatedAtUtc: now, eqEnabled: enabled),
+      ),
+    );
   }
 
   Future<void> applyEqPreset(String presetId) async {
@@ -1204,9 +1245,16 @@ class PlayerController extends Notifier<EvalPlayerState> {
       eqBandsDb: bands,
     );
     await _engine.setEqualizer(enabled: true, bandsDb: bands);
-    unawaited(_repository.setSetting(_kEqEnabledKey, 'true'));
-    unawaited(_repository.setSetting(_kEqPresetKey, preset.id));
-    unawaited(_repository.setSetting(_kEqBandsKey, _encodeBands(bands)));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        dsp: s.dsp.copyWith(
+          updatedAtUtc: now,
+          eqEnabled: true,
+          eqPresetId: preset.id,
+          eqBandsDb: bands,
+        ),
+      ),
+    );
   }
 
   Future<void> setEqBand(int index, double gainDb) async {
@@ -1216,15 +1264,23 @@ class PlayerController extends Notifier<EvalPlayerState> {
       nextBands.add(0.0);
     }
     nextBands[index] = (gainDb.clamp(-12.0, 12.0) * 2).round() / 2.0;
+    final frozen = List<double>.unmodifiable(nextBands);
     state = state.copyWith(
       eqEnabled: true,
       eqPresetId: 'custom',
-      eqBandsDb: List<double>.unmodifiable(nextBands),
+      eqBandsDb: frozen,
     );
-    await _engine.setEqualizer(enabled: true, bandsDb: nextBands);
-    unawaited(_repository.setSetting(_kEqEnabledKey, 'true'));
-    unawaited(_repository.setSetting(_kEqPresetKey, 'custom'));
-    unawaited(_repository.setSetting(_kEqBandsKey, _encodeBands(nextBands)));
+    await _engine.setEqualizer(enabled: true, bandsDb: frozen);
+    await _persistShared(
+      (s, now) => s.copyWith(
+        dsp: s.dsp.copyWith(
+          updatedAtUtc: now,
+          eqEnabled: true,
+          eqPresetId: 'custom',
+          eqBandsDb: frozen,
+        ),
+      ),
+    );
   }
 
   Future<void> resetEq() => applyEqPreset('flat');
@@ -1277,44 +1333,88 @@ class PlayerController extends Notifier<EvalPlayerState> {
       themeSurfaceMode: mode,
       ambientGlowEnabled: glow,
     );
-    unawaited(_repository.setSetting(_kThemeSurfaceKey, mode.name));
     unawaited(_repository.setSetting(_kAmbientGlowKey, glow.toString()));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        appearance:
+            s.appearance.copyWith(updatedAtUtc: now, themeSurfaceMode: mode),
+      ),
+    );
   }
 
   Future<void> setAlbumArtStyle(EvalAlbumArtStyle style) async {
     state = state.copyWith(albumArtStyle: style);
-    unawaited(_repository.setSetting(_kAlbumArtStyleKey, style.name));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        appearance:
+            s.appearance.copyWith(updatedAtUtc: now, albumArtStyle: style),
+      ),
+    );
   }
 
   Future<void> setLyricsFontScale(double scale) async {
     final clamped = (scale.clamp(0.85, 1.35) * 20).round() / 20.0;
     state = state.copyWith(lyricsFontScale: clamped);
-    unawaited(_repository.setSetting(_kLyricsFontScaleKey, clamped.toString()));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        lyrics:
+            s.lyrics.copyWith(updatedAtUtc: now, lyricsFontScale: clamped),
+      ),
+    );
+  }
+
+  Future<void> setLyricsAlignment(EvalLyricsAlignment alignment) async {
+    state = state.copyWith(lyricsAlignment: alignment);
+    await _persistShared(
+      (s, now) => s.copyWith(
+        lyrics:
+            s.lyrics.copyWith(updatedAtUtc: now, lyricsAlignment: alignment),
+      ),
+    );
+  }
+
+  Future<void> cycleLyricsAlignment() {
+    final next = switch (state.lyricsAlignment) {
+      EvalLyricsAlignment.auto => EvalLyricsAlignment.left,
+      EvalLyricsAlignment.left => EvalLyricsAlignment.center,
+      EvalLyricsAlignment.center => EvalLyricsAlignment.auto,
+    };
+    return setLyricsAlignment(next);
   }
 
   Future<void> setHapticsEnabled(bool enabled) async {
     state = state.copyWith(hapticsEnabled: enabled);
-    unawaited(_repository.setSetting(_kHapticsEnabledKey, enabled.toString()));
+    await _persistLocal((l) => l.copyWith(hapticsEnabled: enabled));
   }
 
   Future<void> setAutoScanOnStartup(bool enabled) async {
     state = state.copyWith(autoScanOnStartup: enabled);
-    unawaited(_repository.setSetting(_kAutoScanKey, enabled.toString()));
+    await _persistLocal((l) => l.copyWith(autoScanOnStartup: enabled));
   }
 
   Future<void> setPreloadNextTrack(bool enabled) async {
     state = state.copyWith(preloadNextTrack: enabled);
-    unawaited(_repository.setSetting(_kPreloadNextKey, enabled.toString()));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        playback:
+            s.playback.copyWith(updatedAtUtc: now, preloadNextTrack: enabled),
+      ),
+    );
   }
 
   Future<void> setWifiOnlySync(bool enabled) async {
     state = state.copyWith(wifiOnlySync: enabled);
-    unawaited(_repository.setSetting(_kWifiOnlySyncKey, enabled.toString()));
+    await _persistLocal((l) => l.copyWith(wifiOnlySync: enabled));
   }
 
   Future<void> setResumeAcrossDevices(bool enabled) async {
     state = state.copyWith(resumeAcrossDevices: enabled);
-    unawaited(_repository.setSetting(_kResumeDevicesKey, enabled.toString()));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        privacy:
+            s.privacy.copyWith(updatedAtUtc: now, resumeAcrossDevices: enabled),
+      ),
+    );
   }
 
   void setPrivateSession(bool enabled) {
@@ -1323,12 +1423,16 @@ class PlayerController extends Notifier<EvalPlayerState> {
 
   Future<void> setPauseHistory(bool enabled) async {
     state = state.copyWith(pauseHistory: enabled);
-    unawaited(_repository.setSetting(_kPauseHistoryKey, enabled.toString()));
+    await _persistShared(
+      (s, now) => s.copyWith(
+        privacy: s.privacy.copyWith(updatedAtUtc: now, pauseHistory: enabled),
+      ),
+    );
   }
 
   Future<void> clearListeningHistory() async {
     state = state.copyWith(recentTrackIds: const []);
-    await _repository.setSetting(_kRecentHistoryKey, '[]');
+    await _persistLocal((l) => l.copyWith(recentTrackIds: const []));
   }
 
   void _recordHistoryIfAllowed(String trackId) {
@@ -1338,7 +1442,185 @@ class PlayerController extends Notifier<EvalPlayerState> {
       ...state.recentTrackIds.where((id) => id != trackId),
     ].take(60).toList(growable: false);
     state = state.copyWith(recentTrackIds: next);
-    unawaited(_repository.setSetting(_kRecentHistoryKey, jsonEncode(next)));
+    unawaited(_persistLocal((l) => l.copyWith(recentTrackIds: next)));
+  }
+
+  Future<void> _persistShared(
+    SharedSettingsDoc Function(SharedSettingsDoc current, DateTime nowUtc)
+        transform,
+  ) async {
+    _hasUserMutatedSettings = true;
+    final now = DateTime.now().toUtc();
+    _sharedSettings = transform(_sharedSettings, now);
+    await _settingsStore.saveShared(_sharedSettings);
+  }
+
+  Future<void> _persistLocal(
+    LocalSettingsDoc Function(LocalSettingsDoc current) transform,
+  ) async {
+    _hasUserMutatedSettings = true;
+    final now = DateTime.now().toUtc();
+    _localSettings = transform(_localSettings).copyWith(updatedAtUtc: now);
+    await _settingsStore.saveLocal(_localSettings);
+  }
+
+  /// Hot-reloads `shared_settings.json` into active audio engine & UI state
+  /// immediately after a 2-way LAN Sync merges newer branches from another device.
+  Future<void> reloadSharedSettingsFromStore() async {
+    final shared = await _settingsStore.loadShared();
+    if (_disposed) return;
+    _sharedSettings = shared;
+
+    await _engine.setPlaybackRate(shared.playback.playbackRate);
+    await _engine.setReplayGainMode(shared.dsp.replayGainMode);
+    await _engine.setCrossfadeSeconds(shared.playback.crossfadeSeconds);
+    await _engine.setGaplessPlayback(shared.playback.gaplessPlayback);
+    await _engine.setMonoAudio(shared.dsp.monoAudio);
+    await _engine.setEqualizer(
+      enabled: shared.dsp.eqEnabled,
+      bandsDb: shared.dsp.eqBandsDb,
+    );
+    if (_disposed) return;
+
+    state = state.copyWith(
+      playbackRate: shared.playback.playbackRate,
+      replayGainMode: shared.dsp.replayGainMode,
+      crossfadeSeconds: shared.playback.crossfadeSeconds,
+      gaplessPlayback: shared.playback.gaplessPlayback,
+      monoAudio: shared.dsp.monoAudio,
+      eqEnabled: shared.dsp.eqEnabled,
+      eqPresetId: shared.dsp.eqPresetId,
+      eqBandsDb: shared.dsp.eqBandsDb,
+      themeSurfaceMode: shared.appearance.themeSurfaceMode,
+      ambientGlowEnabled:
+          shared.appearance.themeSurfaceMode == EvalThemeSurfaceMode.ambientBlur,
+      albumArtStyle: shared.appearance.albumArtStyle,
+      lyricsFontScale: shared.lyrics.lyricsFontScale,
+      lyricsAlignment: shared.lyrics.lyricsAlignment,
+      preloadNextTrack: shared.playback.preloadNextTrack,
+      resumeAcrossDevices: shared.privacy.resumeAcrossDevices,
+      pauseHistory: shared.privacy.pauseHistory,
+    );
+  }
+
+  Future<({SharedSettingsDoc shared, LocalSettingsDoc local})>
+      _migrateLegacySqliteSettingsIfAny() async {
+    final savedVolumeRaw = await _repository.getSetting(_kVolumeSettingKey);
+    final savedRateRaw = await _repository.getSetting(_kPlaybackRateKey);
+    final savedRgRaw = await _repository.getSetting(_kReplayGainSettingKey);
+    final savedExclRaw = await _repository.getSetting(_kExclusiveAudioKey);
+    final savedFadeRaw = await _repository.getSetting(_kCrossfadeSecondsKey);
+    final savedGaplessRaw = await _repository.getSetting(_kGaplessKey);
+    final savedMonoRaw = await _repository.getSetting(_kMonoAudioKey);
+    final savedDeviceRaw = await _repository.getSetting(_kAudioDeviceKey);
+    final savedEqOnRaw = await _repository.getSetting(_kEqEnabledKey);
+    final savedEqPresetRaw = await _repository.getSetting(_kEqPresetKey);
+    final savedEqBandsRaw = await _repository.getSetting(_kEqBandsKey);
+    final savedGlowRaw = await _repository.getSetting(_kAmbientGlowKey);
+    final savedThemeRaw = await _repository.getSetting(_kThemeSurfaceKey);
+    final savedArtStyleRaw = await _repository.getSetting(_kAlbumArtStyleKey);
+    final savedFontScaleRaw =
+        await _repository.getSetting(_kLyricsFontScaleKey);
+    final savedLyricsAlignRaw =
+        await _repository.getSetting(_kLyricsAlignmentKey);
+    final savedHapticsRaw = await _repository.getSetting(_kHapticsEnabledKey);
+    final savedAutoScanRaw = await _repository.getSetting(_kAutoScanKey);
+    final savedPreloadRaw = await _repository.getSetting(_kPreloadNextKey);
+    final savedWifiSyncRaw = await _repository.getSetting(_kWifiOnlySyncKey);
+    final savedResumeRaw = await _repository.getSetting(_kResumeDevicesKey);
+    final savedPauseHistRaw = await _repository.getSetting(_kPauseHistoryKey);
+    final savedRecentRaw = await _repository.getSetting(_kRecentHistoryKey);
+
+    final hasLegacy = [
+      savedVolumeRaw,
+      savedRateRaw,
+      savedRgRaw,
+      savedExclRaw,
+      savedFadeRaw,
+      savedEqOnRaw,
+      savedGlowRaw,
+      savedThemeRaw,
+    ].any((v) => v != null && v.isNotEmpty);
+
+    if (!hasLegacy) {
+      return (
+        shared: SharedSettingsDoc.defaults(),
+        local: LocalSettingsDoc.defaults(),
+      );
+    }
+
+    final now = DateTime.now().toUtc();
+    final savedTheme = EvalThemeSurfaceMode.values.firstWhere(
+      (m) => m.name == savedThemeRaw,
+      orElse: () => savedGlowRaw == 'false'
+          ? EvalThemeSurfaceMode.nothingDark
+          : EvalThemeSurfaceMode.ambientBlur,
+    );
+    final savedArt = EvalAlbumArtStyle.values.firstWhere(
+      (m) => m.name == savedArtStyleRaw,
+      orElse: () => EvalAlbumArtStyle.vinylDisc,
+    );
+    final savedAlign = EvalLyricsAlignment.values.firstWhere(
+      (m) => m.name == savedLyricsAlignRaw,
+      orElse: () => EvalLyricsAlignment.auto,
+    );
+    final savedRg = EvalReplayGainMode.values.firstWhere(
+      (m) => m.name == savedRgRaw,
+      orElse: () => EvalReplayGainMode.track,
+    );
+
+    final shared = SharedSettingsDoc(
+      schemaVersion: kCurrentSettingsSchemaVersion,
+      dsp: SharedDspSettings(
+        updatedAtUtc: now,
+        eqEnabled: savedEqOnRaw == 'true',
+        eqPresetId: savedEqPresetRaw ?? 'flat',
+        eqBandsDb: _parseBands(savedEqBandsRaw),
+        replayGainMode: savedRg,
+        monoAudio: savedMonoRaw == 'true',
+      ),
+      playback: SharedPlaybackSettings(
+        updatedAtUtc: now,
+        playbackRate:
+            double.tryParse(savedRateRaw ?? '')?.clamp(0.5, 3.0) ?? 1.0,
+        gaplessPlayback: savedGaplessRaw != 'false',
+        crossfadeSeconds: (int.tryParse(savedFadeRaw ?? '') ?? 0).clamp(0, 12),
+        preloadNextTrack: savedPreloadRaw != 'false',
+      ),
+      appearance: SharedAppearanceSettings(
+        updatedAtUtc: now,
+        themeSurfaceMode: savedTheme,
+        albumArtStyle: savedArt,
+      ),
+      lyrics: SharedLyricsSettings(
+        updatedAtUtc: now,
+        lyricsFontScale:
+            double.tryParse(savedFontScaleRaw ?? '')?.clamp(0.85, 1.35) ?? 1.0,
+        lyricsAlignment: savedAlign,
+      ),
+      privacy: SharedPrivacySettings(
+        updatedAtUtc: now,
+        resumeAcrossDevices: savedResumeRaw != 'false',
+        pauseHistory: savedPauseHistRaw == 'true',
+      ),
+    );
+
+    final local = LocalSettingsDoc(
+      schemaVersion: kCurrentSettingsSchemaVersion,
+      updatedAtUtc: now,
+      volume: double.tryParse(savedVolumeRaw ?? '')?.clamp(0.0, 1.0) ?? 0.85,
+      exclusiveAudio: savedExclRaw == 'true',
+      selectedAudioDeviceName:
+          (savedDeviceRaw != null && savedDeviceRaw.isNotEmpty)
+              ? savedDeviceRaw
+              : 'auto',
+      hapticsEnabled: savedHapticsRaw != 'false',
+      autoScanOnStartup: savedAutoScanRaw != 'false',
+      wifiOnlySync: savedWifiSyncRaw != 'false',
+      recentTrackIds: _parseStringList(savedRecentRaw),
+    );
+
+    return (shared: shared, local: local);
   }
 
   /// Scans actual cover cache & synced audio folders on disk for Settings.
@@ -1401,32 +1683,15 @@ class PlayerController extends Notifier<EvalPlayerState> {
     return deleted;
   }
 
-  /// Exports full Settings + Playlists + Favorites to a portable JSON string.
+  /// Exports full Schema v2 portable backup (`shared_settings` +
+  /// `local_settings` + Favorites + Custom Playlists) to JSON.
   String exportBackupJson() {
     final payload = <String, dynamic>{
-      'format': 'evalaudio_backup_v1',
+      'format': 'evalaudio_backup_v2',
+      'schema_version': kCurrentSettingsSchemaVersion,
       'exportedAtUtc': DateTime.now().toUtc().toIso8601String(),
-      'settings': {
-        'volume': state.volume,
-        'playbackRate': state.playbackRate,
-        'replayGainMode': state.replayGainMode.name,
-        'exclusiveAudio': state.exclusiveAudio,
-        'crossfadeSeconds': state.crossfadeSeconds,
-        'gaplessPlayback': state.gaplessPlayback,
-        'monoAudio': state.monoAudio,
-        'eqEnabled': state.eqEnabled,
-        'eqPresetId': state.eqPresetId,
-        'eqBandsDb': state.eqBandsDb,
-        'themeSurfaceMode': state.themeSurfaceMode.name,
-        'albumArtStyle': state.albumArtStyle.name,
-        'lyricsFontScale': state.lyricsFontScale,
-        'hapticsEnabled': state.hapticsEnabled,
-        'autoScanOnStartup': state.autoScanOnStartup,
-        'preloadNextTrack': state.preloadNextTrack,
-        'wifiOnlySync': state.wifiOnlySync,
-        'resumeAcrossDevices': state.resumeAcrossDevices,
-        'pauseHistory': state.pauseHistory,
-      },
+      'shared_settings': _sharedSettings.toJson(),
+      'local_settings': _localSettings.toJson(),
       'favoriteTrackIds': state.favoriteTracks.map((t) => t.id).toList(),
       'playlists': state.playlists
           .map((pl) => {'name': pl.name, 'trackIds': pl.trackIds})
@@ -1435,94 +1700,51 @@ class PlayerController extends Notifier<EvalPlayerState> {
     return const JsonEncoder.withIndent('  ').convert(payload);
   }
 
-  /// Restores Settings, Favorites & Playlists from a JSON backup string.
+  /// Restores Schema v1 (auto-migrated) or Schema v2 backup JSON cleanly
+  /// without crashing on missing or newly added keys.
   Future<String> importBackupJson(String rawJson) async {
     final decoded = jsonDecode(rawJson);
-    if (decoded is! Map<String, dynamic> ||
-        decoded['format'] != 'evalaudio_backup_v1') {
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('Invalid EvalAudio backup JSON file.');
+    }
+    final format = decoded['format'] as String? ?? '';
+    final isV2 = format == 'evalaudio_backup_v2' ||
+        decoded['shared_settings'] is Map;
+    final isV1 = format == 'evalaudio_backup_v1' && decoded['settings'] is Map;
+    if (!isV2 && !isV1) {
       throw const FormatException('Invalid EvalAudio backup JSON file.');
     }
 
-    final settings = decoded['settings'] as Map<String, dynamic>? ?? const {};
-    if (settings['volume'] is num) {
-      await setVolume((settings['volume'] as num).toDouble());
-    }
-    if (settings['playbackRate'] is num) {
-      await setPlaybackRate((settings['playbackRate'] as num).toDouble());
-    }
-    if (settings['replayGainMode'] is String) {
-      final rg = EvalReplayGainMode.values.firstWhere(
-        (m) => m.name == settings['replayGainMode'],
-        orElse: () => EvalReplayGainMode.track,
+    final SharedSettingsDoc importedShared;
+    final LocalSettingsDoc importedLocal;
+    if (isV2) {
+      importedShared = SharedSettingsDoc.fromJson(
+        (decoded['shared_settings'] as Map?)?.cast<String, dynamic>() ??
+            const {},
       );
-      await setReplayGainMode(rg);
-    }
-    if (settings['exclusiveAudio'] is bool) {
-      await setExclusiveAudio(settings['exclusiveAudio'] as bool);
-    }
-    if (settings['crossfadeSeconds'] is num) {
-      await setCrossfadeSeconds((settings['crossfadeSeconds'] as num).toInt());
-    }
-    if (settings['gaplessPlayback'] is bool) {
-      await setGaplessPlayback(settings['gaplessPlayback'] as bool);
-    }
-    if (settings['monoAudio'] is bool) {
-      await setMonoAudio(settings['monoAudio'] as bool);
-    }
-    if (settings['eqBandsDb'] is List) {
-      final bands = EqPreset.normalizedBands(
-        (settings['eqBandsDb'] as List)
-            .whereType<num>()
-            .map((e) => e.toDouble())
-            .toList(),
+      importedLocal = LocalSettingsDoc.fromJson(
+        (decoded['local_settings'] as Map?)?.cast<String, dynamic>() ??
+            const {},
       );
-      final eqOn = settings['eqEnabled'] == true;
-      final presetId = (settings['eqPresetId'] as String?) ?? 'custom';
-      state = state.copyWith(
-        eqEnabled: eqOn,
-        eqPresetId: presetId,
-        eqBandsDb: bands,
-      );
-      await _engine.setEqualizer(enabled: eqOn, bandsDb: bands);
-      await _repository.setSetting(_kEqEnabledKey, eqOn.toString());
-      await _repository.setSetting(_kEqPresetKey, presetId);
-      await _repository.setSetting(_kEqBandsKey, _encodeBands(bands));
+    } else {
+      // Seamless v1 flat backup -> v2 split schema migration via SettingsMigrator!
+      final legacyFlat =
+          (decoded['settings'] as Map).cast<String, dynamic>();
+      importedShared = SharedSettingsDoc.fromJson(legacyFlat);
+      importedLocal = LocalSettingsDoc.fromJson(legacyFlat);
     }
-    if (settings['themeSurfaceMode'] is String) {
-      final mode = EvalThemeSurfaceMode.values.firstWhere(
-        (m) => m.name == settings['themeSurfaceMode'],
-        orElse: () => EvalThemeSurfaceMode.ambientBlur,
-      );
-      await setThemeSurfaceMode(mode);
-    }
-    if (settings['albumArtStyle'] is String) {
-      final style = EvalAlbumArtStyle.values.firstWhere(
-        (m) => m.name == settings['albumArtStyle'],
-        orElse: () => EvalAlbumArtStyle.vinylDisc,
-      );
-      await setAlbumArtStyle(style);
-    }
-    if (settings['lyricsFontScale'] is num) {
-      await setLyricsFontScale((settings['lyricsFontScale'] as num).toDouble());
-    }
-    if (settings['hapticsEnabled'] is bool) {
-      await setHapticsEnabled(settings['hapticsEnabled'] as bool);
-    }
-    if (settings['autoScanOnStartup'] is bool) {
-      await setAutoScanOnStartup(settings['autoScanOnStartup'] as bool);
-    }
-    if (settings['preloadNextTrack'] is bool) {
-      await setPreloadNextTrack(settings['preloadNextTrack'] as bool);
-    }
-    if (settings['wifiOnlySync'] is bool) {
-      await setWifiOnlySync(settings['wifiOnlySync'] as bool);
-    }
-    if (settings['resumeAcrossDevices'] is bool) {
-      await setResumeAcrossDevices(settings['resumeAcrossDevices'] as bool);
-    }
-    if (settings['pauseHistory'] is bool) {
-      await setPauseHistory(settings['pauseHistory'] as bool);
-    }
+
+    _sharedSettings = importedShared;
+    _localSettings = importedLocal;
+    await _settingsStore.saveShared(importedShared);
+    await _settingsStore.saveLocal(importedLocal);
+    await reloadSharedSettingsFromStore();
+
+    await setVolume(importedLocal.volume);
+    await setExclusiveAudio(importedLocal.exclusiveAudio);
+    await setHapticsEnabled(importedLocal.hapticsEnabled);
+    await setAutoScanOnStartup(importedLocal.autoScanOnStartup);
+    await setWifiOnlySync(importedLocal.wifiOnlySync);
 
     var restoredPlaylists = 0;
     final playlistsRaw = decoded['playlists'];
@@ -1555,7 +1777,8 @@ class PlayerController extends Notifier<EvalPlayerState> {
       }
     }
 
-    return 'Restored settings${restoredPlaylists > 0 ? ' + $restoredPlaylists playlists' : ''}.';
+    return 'Restored Schema v$kCurrentSettingsSchemaVersion settings'
+        '${restoredPlaylists > 0 ? ' + $restoredPlaylists playlists' : ''}.';
   }
 
   /// Restores all Audio, UI, Library & Privacy preferences to clean defaults
@@ -1563,35 +1786,36 @@ class PlayerController extends Notifier<EvalPlayerState> {
   Future<void> resetAllSettings() async {
     _sleepTimer?.cancel();
     _sleepTimer = null;
-    await setVolume(0.85);
-    await setPlaybackRate(1.0);
-    await setReplayGainMode(EvalReplayGainMode.track);
-    await setExclusiveAudio(false);
-    await setCrossfadeSeconds(0);
-    await setGaplessPlayback(true);
-    await setMonoAudio(false);
-    await selectAudioDevice(EvalAudioDevice.auto);
-    final flat = EqPreset.presets.first.bandsDb;
+    final now = DateTime.now().toUtc();
+    _sharedSettings = SharedSettingsDoc(
+      schemaVersion: kCurrentSettingsSchemaVersion,
+      dsp: SharedDspSettings(updatedAtUtc: now),
+      playback: SharedPlaybackSettings(updatedAtUtc: now),
+      appearance: SharedAppearanceSettings(updatedAtUtc: now),
+      lyrics: SharedLyricsSettings(updatedAtUtc: now),
+      privacy: SharedPrivacySettings(updatedAtUtc: now),
+    );
+    _localSettings = LocalSettingsDoc(
+      schemaVersion: kCurrentSettingsSchemaVersion,
+      updatedAtUtc: now,
+    );
+    await _settingsStore.saveShared(_sharedSettings);
+    await _settingsStore.saveLocal(_localSettings);
+
+    await _engine.setVolume(0.85);
+    await _engine.setExclusiveAudio(false);
+    await _engine.setAudioDevice(EvalAudioDevice.auto);
+    await reloadSharedSettingsFromStore();
     state = state.copyWith(
-      eqEnabled: false,
-      eqPresetId: 'flat',
-      eqBandsDb: flat,
+      volume: 0.85,
+      exclusiveAudio: false,
+      selectedAudioDeviceName: 'auto',
+      hapticsEnabled: true,
+      autoScanOnStartup: true,
+      wifiOnlySync: true,
       clearSleepTimer: true,
       privateSession: false,
     );
-    await _engine.setEqualizer(enabled: false, bandsDb: flat);
-    await _repository.setSetting(_kEqEnabledKey, 'false');
-    await _repository.setSetting(_kEqPresetKey, 'flat');
-    await _repository.setSetting(_kEqBandsKey, _encodeBands(flat));
-    await setThemeSurfaceMode(EvalThemeSurfaceMode.ambientBlur);
-    await setAlbumArtStyle(EvalAlbumArtStyle.vinylDisc);
-    await setLyricsFontScale(1.0);
-    await setHapticsEnabled(true);
-    await setAutoScanOnStartup(true);
-    await setPreloadNextTrack(true);
-    await setWifiOnlySync(true);
-    await setResumeAcrossDevices(true);
-    await setPauseHistory(false);
   }
 
   static List<double> _parseBands(String? raw) {
@@ -1604,9 +1828,6 @@ class PlayerController extends Notifier<EvalPlayerState> {
         .toList(growable: false);
     return EqPreset.normalizedBands(parsed);
   }
-
-  static String _encodeBands(List<double> bands) =>
-      bands.map((b) => b.toStringAsFixed(1)).join(',');
 
   static List<String> _parseStringList(String? raw) {
     if (raw == null || raw.trim().isEmpty) return const [];
@@ -1636,10 +1857,22 @@ class PlayerController extends Notifier<EvalPlayerState> {
     AudioTrack updatedTrack, {
     bool writeToFile = false,
   }) async {
+    final previous = state.libraryTracks
+        .where((t) => t.id == updatedTrack.id)
+        .firstOrNull;
+    final identityChanged = previous != null &&
+        (previous.title.trim() != updatedTrack.title.trim() ||
+            previous.artist.trim() != updatedTrack.artist.trim());
+
     final stamped = updatedTrack.copyWith(
       updatedAtMs: DateTime.now().toUtc().millisecondsSinceEpoch,
     );
     await _repository.upsertTracks([stamped]);
+    if (identityChanged) {
+      // Clear stale lyrics cached under an old placeholder/split title so
+      // LyricsCard & FullscreenLyricsScreen fetch fresh synced lyrics right away.
+      await _repository.deleteCachedLyrics(stamped.id);
+    }
     var wroteFile = false;
     if (writeToFile && !stamped.isRemoteStream) {
       wroteFile = MetadataExtractor.writeTagsToFile(stamped);

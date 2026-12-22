@@ -181,9 +181,11 @@ class _LanSyncCardState extends ConsumerState<LanSyncCard> {
     try {
       final client = ref.read(lanSyncClientProvider);
       final repo = ref.read(libraryRepositoryProvider);
+      final settingsStore = ref.read(settingsStoreProvider);
       final summary = await client.syncWithHost(
         target: target,
         repository: repo,
+        settingsStore: settingsStore,
         downloadAudioFiles: _downloadAudioFiles,
         onProgress: (p) {
           if (mounted) {
@@ -192,10 +194,11 @@ class _LanSyncCardState extends ConsumerState<LanSyncCard> {
         },
       );
 
-      // Reload live UI library so newly synced tracks, covers & lyrics appear immediately.
-      await ref
-          .read(playerControllerProvider.notifier)
-          .reloadLibraryFromDatabase();
+      // Reload live UI library & shared settings so newly synced tracks, covers,
+      // lyrics, EQ & appearance appear immediately.
+      final ctrl = ref.read(playerControllerProvider.notifier);
+      await ctrl.reloadLibraryFromDatabase();
+      await ctrl.reloadSharedSettingsFromStore();
 
       if (!mounted) return;
       setState(() {

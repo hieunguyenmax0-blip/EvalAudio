@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:eval_audio/core/audio/track_model.dart';
 import 'package:eval_audio/core/database/library_repository.dart';
+import 'package:eval_audio/core/settings/settings_store.dart';
 import 'package:eval_audio/core/sync/lan_sync_server.dart';
 import 'package:eval_audio/core/sync/sync_models.dart';
 import 'package:http/http.dart' as http;
@@ -51,10 +52,12 @@ class LanSyncClient {
     );
   }
 
-  /// Runs full 2-way LAN sync with [target].
+  /// Runs full 2-way LAN sync with [target], including per-branch ISO-8601 UTC
+  /// merge of `shared_settings.json` when [settingsStore] is provided.
   Future<LanSyncSummary> syncWithHost({
     required LanSyncPairingTarget target,
     required LibraryRepository repository,
+    SettingsStore? settingsStore,
     required bool downloadAudioFiles,
     String? overrideSyncDir,
     void Function(LanSyncProgress progress)? onProgress,
@@ -306,17 +309,39 @@ class LanSyncClient {
       resumeToPush = localResume;
     }
 
-    // Push newer local edits, lyrics & resume state back to Host (2-way sync).
+    // Per-branch ISO-8601 UTC merge for `shared_settings.json` (never touches
+    // `local_settings.json` hardware preferences!).
+    var settingsBranchesMerged = 0;
+    SharedSettingsDoc? sharedSettingsToPush;
+    if (settingsStore != null) {
+      final localShared = await settingsStore.loadShared();
+      final remoteShared = manifest.sharedSettings;
+      if (remoteShared != null) {
+        final mergedRes = localShared.mergeWith(remoteShared);
+        if (mergedRes.branchesFromRemote > 0) {
+          await settingsStore.saveShared(mergedRes.merged);
+          settingsBranchesMerged += mergedRes.branchesFromRemote;
+        }
+        if (mergedRes.branchesNewerLocally > 0) {
+          sharedSettingsToPush = mergedRes.merged;
+        }
+      } else {
+        sharedSettingsToPush = localShared;
+      }
+    }
+
+    // Push newer local edits, lyrics, shared settings & resume back to Host.
     var metadataPushedToHost = 0;
     if (tracksToPushToHost.isNotEmpty ||
         lyricsToPush.isNotEmpty ||
-        resumeToPush != null) {
+        resumeToPush != null ||
+        sharedSettingsToPush != null) {
       onProgress?.call(
         LanSyncProgress(
           phase: 'PUSH',
           current: totalTracks,
           total: totalTracks == 0 ? 1 : totalTracks,
-          message: 'Pushing newer local edits back to host...',
+          message: 'Pushing newer local edits & shared settings to host...',
           bytesTransferred: bytesTransferred,
         ),
       );
@@ -334,6 +359,7 @@ class LanSyncClient {
               'lyrics':
                   lyricsToPush.map((l) => l.toJson()).toList(growable: false),
               'resumeState': resumeToPush?.toJson(),
+              'sharedSettings': sharedSettingsToPush?.toJson(),
             }),
           )
           .timeout(const Duration(seconds: 15));
@@ -343,6 +369,8 @@ class LanSyncClient {
         metadataPushedToHost =
             (pushJson['mergedTracks'] as num?)?.toInt() ?? 0;
         lyricsSynced += (pushJson['mergedLyrics'] as num?)?.toInt() ?? 0;
+        settingsBranchesMerged +=
+            (pushJson['mergedSettingsBranches'] as num?)?.toInt() ?? 0;
       }
     }
 
@@ -367,6 +395,7 @@ class LanSyncClient {
       skippedExistingFiles: skippedExistingFiles,
       blockedVideoCount: manifest.blockedVideoCount,
       resumeApplied: resumeApplied,
+      settingsBranchesMerged: settingsBranchesMerged,
       elapsedMs: sw.elapsedMilliseconds,
     );
   }
