@@ -1,0 +1,86 @@
+name: Build Android APK
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+      - feat/audio-core
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build EvalAudio Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Setup Flutter (Stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze Dart & Flutter code
+        run: flutter analyze
+
+      - name: Build Android Release APKs (arm64 + armv7)
+        run: flutter build apk --release --split-per-abi
+
+      - name: Prepare named APK files
+        run: |
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/EvalAudio-android-arm64.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk dist/EvalAudio-android-armv7.apk
+          ls -lh dist/
+
+      - name: Upload APK Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: EvalAudio-Android-APK
+          path: dist/*.apk
+          retention-days: 30
+
+      - name: Publish rolling Android Preview Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES="Auto-built **EvalAudio** Android APK from branch \`${{ github.ref_name }}\` (commit \`${{ github.sha }}\`).
+
+          ### Cài đặt trên điện thoại Android
+          - Tải **EvalAudio-android-arm64.apk** (dùng cho hầu hết điện thoại Android đời mới 64-bit).
+          - Nếu máy cũ không cài được bản arm64, tải **EvalAudio-android-armv7.apk**.
+          - Mở file \`.apk\` vừa tải → bấm **Cài đặt** (cho phép cài từ nguồn không xác định nếu Android hỏi)."
+
+          if gh release view android-preview >/dev/null 2>&1; then
+            gh release upload android-preview \
+              dist/EvalAudio-android-arm64.apk \
+              dist/EvalAudio-android-armv7.apk \
+              --clobber
+            gh release edit android-preview \
+              --target "${{ github.sha }}" \
+              --notes "$NOTES"
+          else
+            gh release create android-preview \
+              dist/EvalAudio-android-arm64.apk \
+              dist/EvalAudio-android-armv7.apk \
+              --target "${{ github.sha }}" \
+              --title "EvalAudio Android Preview (APK)" \
+              --prerelease \
+              --notes "$NOTES"
+          fi
